@@ -65,3 +65,16 @@ with DAG(
 ) as dag_timeout_net:
     PythonOperator(task_id="sleeper", python_callable=sleep_forever)
 enable_telomere_tracking(dag_timeout_net)
+
+
+# Scenario: schedule monitor. Each run's start moves e2e_scheduled.schedule's
+# single "schedule" slot along. The test unpauses it, watches two runs, then
+# pauses it again.
+with DAG(
+    "e2e_scheduled",
+    schedule=timedelta(minutes=1),
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+) as dag_scheduled:
+    PythonOperator(task_id="a", python_callable=ok)
+enable_telomere_tracking(dag_scheduled)

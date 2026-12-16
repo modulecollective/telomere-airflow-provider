@@ -21,9 +21,9 @@ from `tests/e2e/dags/`) are automatically loaded.
 
 ## What's Included
 
-- Apache Airflow 3.3 with LocalExecutor: `api-server`, `scheduler`, and the
+- Apache Airflow 3.4 with LocalExecutor: `api-server`, `scheduler`, and the
   (mandatory in 3.x) `dag-processor`
-- PostgreSQL 16 for Airflow metadata
+- PostgreSQL 18 for Airflow metadata
 - SimpleAuthManager with fixed dev credentials (airflow / airflow) so the
   UI and the JWT token endpoint work out of the box
 - Automatic installation of telomere-airflow-provider from local source

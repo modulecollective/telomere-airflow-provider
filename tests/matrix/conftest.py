@@ -6,9 +6,11 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import requests
+import requests_mock as rm
 
 from telomere_provider.hooks.telomere import TelomereHook
 
@@ -27,101 +29,136 @@ def airflow_db():
         )
 
 
+# Telomere's key rule; the fake rejects a start whose key breaks it, as the
+# server does with 400.
+KEY_RULE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+~=,-]{0,199}")
+START = re.compile(rf"{re.escape(BASE)}/api/lifecycles/[^/]+/runs$")
+RESOLVE = re.compile(rf"{re.escape(BASE)}/api/lifecycles/[^/]+/runs/[^/]+/(end|fail)$")
+RESOLVE_PATH = re.compile(r"/api/lifecycles/([^/]+)/runs/([^/]+)/(end|fail)")
+
+
 class FakeTelomere:
     """
-    The Telomere endpoints the provider touches, over requests-mock.
+    Telomere's keyed run slots, over requests-mock.
 
-    Lifecycle GETs 404 (forcing creation), run starts hand out sequential IDs,
-    end/fail/respawn succeed. Individual endpoints can be taken "down"
-    (raising ConnectionError) to simulate API outages.
+    Only the routes the provider is meant to use are registered: a start on a
+    lifecycle, and end or fail on a lifecycle and key. Any other request
+    (the removed respawn and by-id routes, the run listing) is recorded in
+    ``unexpected`` and fails the test at teardown.
+
+    The slot rules follow Telomere's documented contract:
+
+    - start creates the lifecycle when it carries ``timeoutSeconds`` (404
+      otherwise); without a key, the run's id is its key; a run still running
+      on the key is resolved per ``onReplace`` (default ``complete``).
+    - end: 200 when the key's most recent run is running or timed out, 409
+      when it is completed or failed, 404 when there is none.
+    - fail: 200 when it is running, 409 otherwise, 404 when there is none.
+
+    Starts or resolutions can be taken "down" (ConnectionError) to simulate
+    API outages.
     """
 
     def __init__(self, requests_mock):
         self.m = requests_mock
+        self.lifecycles: set[str] = set()
+        self.runs: list[dict] = []
+        self.unexpected: list[str] = []
+        self.starts_down = False
+        self.resolves_down = False
         self._next_run = 0
-        self._runs = []
-        self._resolved = []
-        self.m.get(re.compile(rf"{BASE}/api/lifecycles/[^/]+$"), status_code=404)
-        self.m.post(f"{BASE}/api/lifecycles", status_code=201, json={"created": True})
-        self.m.post(
-            re.compile(rf"{BASE}/api/lifecycles/[^/]+/respawn$"), json={"id": "schedule-run"}
-        )
-        self.m.post(re.compile(rf"{BASE}/api/lifecycles/[^/]+/runs$"), json=self._start_run)
-        self.m.get(f"{BASE}/api/runs", json=self._list_runs)
-        self.m.post(re.compile(rf"{BASE}/api/runs/[^/]+/end$"), json=self._resolve_run)
-        self.m.post(re.compile(rf"{BASE}/api/runs/[^/]+/fail$"), json=self._resolve_run)
-
-    def _start_run(self, request, context):
-        self._next_run += 1
-        run = {
-            "id": f"tlm-run-{self._next_run}",
-            "status": "running",
-            "startedAt": datetime.now(timezone.utc).isoformat(),
-            "tags": request.json().get("tags", {}),
-        }
-        self._runs.insert(0, run)
-        return run
-
-    def _list_runs(self, request, context):
-        status = request.qs.get("status", [None])[0]
-        items = [run for run in self._runs if status is None or run["status"] == status]
-        return {"items": items, "total": len(items), "page": 1, "pageSize": 100}
-
-    def _resolve_run(self, request, context):
-        action, run_id = self._parse_resolution(request.path)
-        # Match prod: only running runs can be resolved; end/fail on any other
-        # status returns 409 rather than overwriting the prior resolution.
-        for run in self._runs:
-            if run["id"] == run_id and run["status"] != "running":
-                context.status_code = 409
-                return {"error": 'Only runs in "running" status can be ended'}
-        self._resolved.append((action, run_id))
-        for run in self._runs:
-            if run["id"] == run_id:
-                run["status"] = "completed" if action == "end" else "failed"
-        return {"status": "completed" if action == "end" else "failed"}
+        self._resolved: list[tuple[str, str]] = []
+        self._attempted: list[tuple[str, str]] = []
+        # Registered first, so matched last: anything no route below claims.
+        self.m.register_uri(rm.ANY, rm.ANY, status_code=599, json=self._unexpected)
+        self.m.post(START, json=self._start_run)
+        self.m.post(RESOLVE, json=self._resolve_run)
 
     @staticmethod
-    def _parse_resolution(path):
-        match = re.fullmatch(r"/api/runs/([^/]+)/(end|fail)", path)
-        return match.group(2), match.group(1)
+    def _segments(request):
+        # request.path is lower-cased by requests-mock; keys are case-sensitive.
+        return [unquote(part) for part in urlsplit(request.url).path.split("/")]
 
-    def start_down(self):
-        """Simulate the API being unreachable when a run would be started."""
-        self.m.post(
-            re.compile(rf"{BASE}/api/lifecycles/[^/]+/runs$"),
-            exc=requests.exceptions.ConnectionError,
-        )
-        # ensure_lifecycle happens first; take it down too for a full outage
-        self.m.get(
-            re.compile(rf"{BASE}/api/lifecycles/[^/]+$"),
-            exc=requests.exceptions.ConnectionError,
-        )
+    def _unexpected(self, request, context):
+        self.unexpected.append(f"{request.method} {request.url}")
+        return {"error": "route not registered in FakeTelomere"}
 
-    def resolve_down(self):
-        """Simulate the API being unreachable when a run would be resolved."""
-        self.m.post(
-            re.compile(rf"{BASE}/api/runs/[^/]+/end$"),
-            exc=requests.exceptions.ConnectionError,
-        )
-        self.m.post(
-            re.compile(rf"{BASE}/api/runs/[^/]+/fail$"),
-            exc=requests.exceptions.ConnectionError,
-        )
+    def _latest(self, lifecycle, key):
+        matches = [run for run in self.runs if run["lifecycle"] == lifecycle and run["key"] == key]
+        return matches[-1] if matches else None
+
+    def _start_run(self, request, context):
+        if self.starts_down:
+            raise requests.exceptions.ConnectionError("induced: start down")
+        lifecycle = self._segments(request)[3]
+        body = request.json()
+        if lifecycle not in self.lifecycles:
+            if "timeoutSeconds" not in body:
+                context.status_code = 404
+                return {"error": "Pass timeoutSeconds to create it with this run"}
+            self.lifecycles.add(lifecycle)
+        self._next_run += 1
+        run_id = f"tlm-run-{self._next_run}"
+        key = body.get("key", run_id)
+        if not KEY_RULE.fullmatch(key):
+            context.status_code = 400
+            return {"error": f"invalid key {key!r}"}
+
+        replaced = None
+        previous = self._latest(lifecycle, key)
+        if previous is not None and previous["status"] == "running":
+            previous["status"] = {"complete": "completed", "fail": "failed", "timeout": "timeout"}[
+                body.get("onReplace", "complete")
+            ]
+            replaced = {"id": previous["id"], "status": previous["status"]}
+
+        run = {
+            "id": run_id,
+            "lifecycle": lifecycle,
+            "key": key,
+            "name": body.get("name"),
+            "status": "running",
+            "timeoutSeconds": body.get("timeoutSeconds"),
+            "startedAt": datetime.now(timezone.utc).isoformat(),
+            "tags": body.get("tags", {}),
+        }
+        self.runs.append(run)
+        context.status_code = 201
+        return {**run, "replaced": replaced}
+
+    def _resolve_run(self, request, context):
+        lifecycle, key, action = RESOLVE_PATH.fullmatch(urlsplit(request.url).path).groups()
+        lifecycle, key = unquote(lifecycle), unquote(key)
+        self._attempted.append((action, key))
+        if self.resolves_down:
+            raise requests.exceptions.ConnectionError("induced: resolve down")
+        run = self._latest(lifecycle, key)
+        if run is None:
+            context.status_code = 404
+            return {"error": "No run with this key"}
+        allowed = {"running", "timeout"} if action == "end" else {"running"}
+        if run["status"] not in allowed:
+            context.status_code = 409
+            return {"error": f"Run is {run['status']}"}
+        run["status"] = "completed" if action == "end" else "failed"
+        self._resolved.append((action, key))
+        return run
+
+    def runs_on(self, lifecycle, key):
+        """Every run started on a lifecycle and key, oldest first."""
+        return [run for run in self.runs if run["lifecycle"] == lifecycle and run["key"] == key]
 
     def resolutions(self):
-        """Ordered ("end"|"fail", run_id) resolutions the API *accepted*."""
+        """Ordered ("end"|"fail", key) resolutions the API *accepted*."""
         return list(self._resolved)
 
     def attempted_resolutions(self):
-        """Like resolutions(), but including requests that errored in flight."""
-        return [
-            self._parse_resolution(r.path)
-            for r in self.m.request_history
-            if re.fullmatch(r"/api/runs/[^/]+/(end|fail)", r.path)
-        ]
+        """Like resolutions(), but including requests that errored or were refused."""
+        return list(self._attempted)
 
 
 @pytest.fixture
 def telomere(requests_mock):
-    return FakeTelomere(requests_mock)
+    fake = FakeTelomere(requests_mock)
+    yield fake
+    assert fake.unexpected == [], "provider called routes Telomere does not serve"

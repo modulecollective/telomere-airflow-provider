@@ -5,6 +5,59 @@ All notable changes to telomere-airflow-provider will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-15
+
+Telomere replaced its by-id end and fail routes and its respawn and unspawn
+routes with keyed runs: a run is addressed by its lifecycle and a
+caller-chosen key. 2.x calls the removed routes, so on current Telomere every
+tracked DAG run stays open until it times out and the schedule monitor never
+starts. Airflow isolates listener errors, so none of this shows in Airflow.
+3.0 uses the keyed routes.
+
+### Changed
+
+- **Requires Python >= 3.11** (3.10 reached end of life in October 2026) and
+  `requests>=2.32`. Airflow stays at `>=3.0,<4`.
+- The listener addresses each DAG run's Telomere run as lifecycle
+  `<dag_id>.dag`, key derived from the Airflow `run_id` (the `run_id` itself
+  when Telomere accepts it as a key, otherwise `sha256-<hex digest>`). A start
+  and an end are one POST each; the list-and-match lookup is gone.
+- A cleared DAG run that runs again starts a new Telomere run on the same
+  key. If the earlier attempt's verdict never reached Telomere, that earlier
+  run is closed as timed out (`onReplace: "timeout"`).
+- The schedule monitor is one run on `<dag_id>.schedule`, key `schedule`;
+  each DAG run's start completes it and starts the next.
+- Telomere runs are named after the Airflow `run_id`, so alerts read
+  `my_dag.dag / scheduled__2026-12-15T00:00:00+00:00`.
+  `TelomereLifecycleOperator` runs are named the same way, with the map index
+  for a mapped task.
+- A DAG run that outlives its Telomere timeout and then succeeds is now
+  recorded as completed, and Telomere sends "finished after all". On 2.x that
+  end was refused and the run stayed timed out. A failure after a timeout is
+  still refused.
+- `TelomereHook.end_run(lifecycle_name, key, message=None)` and
+  `fail_run(lifecycle_name, key, message=None)` replace the run-id forms. A
+  409 is still treated as success; a 404 (no run on the key) raises
+  `TelomereApiError` with `status_code` 404, which the listener logs as "No
+  running Telomere run found".
+- `TelomereHook.start_run` takes keyword-only `key`, `name` and `on_replace`.
+- Lifecycles the provider creates no longer get a description: the start call
+  that creates them has no field for one.
+- Development: Airflow 3.4.1 in the lock and the compose image, PostgreSQL 18,
+  CI legs Python 3.11 / Airflow 3.0.6 and Python 3.14 / Airflow 3.4,
+  current majors of the GitHub Actions, and SPDX licence metadata.
+
+### Removed
+
+- `TelomereHook.respawn`, `unspawn` and `ensure_lifecycle`. The routes behind
+  the first two no longer exist; a start that carries a timeout creates its
+  lifecycle.
+
+### Upgrade note
+
+Telomere runs that 2.x started and that are still open at the upgrade cannot
+be addressed by 3.0, and each times out once.
+
 ## [2.0.1] - 2026-07-17
 
 Telomere now enforces the documented running-only contract: `end`/`fail` on a

@@ -6,25 +6,30 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from telomere_provider.hooks.telomere import TelomereHook
 from telomere_provider.operators.telomere import TelomereLifecycleOperator
 
 
 @pytest.fixture
 def hook(monkeypatch):
-    instance = MagicMock()
-    instance.start_run.return_value = {"id": "tlm-task-run-1"}
+    instance = MagicMock(spec=TelomereHook)
+    # An unkeyed start: the server uses the run id as the key.
+    instance.start_run.return_value = {"id": "tlm-task-run-1", "key": "tlm-task-run-1"}
     monkeypatch.setattr(
         "telomere_provider.operators.telomere.TelomereHook", MagicMock(return_value=instance)
     )
     return instance
 
 
-def make_context(dag_id="my_dag", task_id="my_task", execution_timeout=None, try_number=1):
+def make_context(
+    dag_id="my_dag", task_id="my_task", execution_timeout=None, try_number=1, map_index=-1
+):
     ti = MagicMock()
     ti.dag_id = dag_id
     ti.task_id = task_id
     ti.run_id = "manual__2026-01-01"
     ti.try_number = try_number
+    ti.map_index = map_index
     return {
         "dag": SimpleNamespace(dag_id=dag_id),
         "task": SimpleNamespace(task_id=task_id, execution_timeout=execution_timeout),
@@ -54,6 +59,23 @@ class TestLifecycleName:
         )
         op.execute(make_context(task_id="t"))
         assert hook.start_run.call_args.kwargs["lifecycle_name"] == "my_dag.dyn_t"
+
+
+class TestStart:
+    def test_starts_unkeyed_without_a_lifecycle_call(self, hook):
+        op = TelomereLifecycleOperator(task_id="t", python_callable=lambda: None)
+        op.execute(make_context(task_id="t"))
+        start = hook.start_run.call_args.kwargs
+        assert "key" not in start
+        assert start["name"] == "manual__2026-01-01"
+        # The start carries timeout_seconds, which creates the lifecycle.
+        assert start["timeout_seconds"] == 3600
+        assert [c[0] for c in hook.method_calls] == ["start_run", "end_run"]
+
+    def test_mapped_task_name_carries_map_index(self, hook):
+        op = TelomereLifecycleOperator(task_id="t", python_callable=lambda: None)
+        op.execute(make_context(map_index=2))
+        assert hook.start_run.call_args.kwargs["name"] == "manual__2026-01-01[2]"
 
 
 class TestTimeout:
@@ -105,8 +127,9 @@ class TestExecution:
     def test_callable_result_returned_and_run_ended(self, hook):
         op = TelomereLifecycleOperator(task_id="t", python_callable=lambda: "result")
         assert op.execute(make_context()) == "result"
-        hook.end_run.assert_called_once()
-        assert hook.end_run.call_args.args[0] == "tlm-task-run-1"
+        hook.end_run.assert_called_once_with(
+            "my_dag.my_task", "tlm-task-run-1", message="Task completed successfully"
+        )
         assert not hook.fail_run.called
 
     def test_callable_with_kwargs_receives_context(self, hook):
@@ -139,6 +162,7 @@ class TestExecution:
         with pytest.raises(ValueError, match="task exploded"):
             op.execute(make_context())
         hook.fail_run.assert_called_once()
+        assert hook.fail_run.call_args.args == ("my_dag.my_task", "tlm-task-run-1")
         assert "task exploded" in hook.fail_run.call_args.kwargs["message"]
         assert not hook.end_run.called
 
@@ -205,10 +229,18 @@ class TestOnKill:
     def test_on_kill_fails_run(self, hook):
         # Row 20: externally stopped task reports failure instead of dangling
         op = TelomereLifecycleOperator(task_id="t", python_callable=lambda: 1)
-        op._run_id = "tlm-task-run-1"
+        op._telomere_run = ("my_dag.t", "tlm-task-run-1")
         op.on_kill()
-        hook.fail_run.assert_called_once()
-        assert hook.fail_run.call_args.args[0] == "tlm-task-run-1"
+        hook.fail_run.assert_called_once_with(
+            "my_dag.t", "tlm-task-run-1", message="Task was externally stopped (killed)"
+        )
+
+    def test_on_kill_after_execute_started_uses_started_key(self, hook):
+        # on_kill gets no context: it must use what the start recorded.
+        op = TelomereLifecycleOperator(task_id="t", python_callable=lambda: 1)
+        op._start_telomere_run(make_context(task_id="t"))
+        op.on_kill()
+        assert hook.fail_run.call_args.args == ("my_dag.t", "tlm-task-run-1")
 
     def test_on_kill_noop_without_run(self, hook):
         op = TelomereLifecycleOperator(task_id="t", python_callable=lambda: 1)
@@ -218,5 +250,5 @@ class TestOnKill:
     def test_on_kill_swallows_api_errors(self, hook):
         hook.fail_run.side_effect = RuntimeError("api down")
         op = TelomereLifecycleOperator(task_id="t", python_callable=lambda: 1)
-        op._run_id = "r"
+        op._telomere_run = ("my_dag.t", "r")
         op.on_kill()  # must not raise

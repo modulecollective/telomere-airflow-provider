@@ -12,8 +12,10 @@ from airflow.sdk import DAG
 from airflow.serialization import serialized_objects
 
 from telomere_provider import get_provider_info
+from telomere_provider.hooks.telomere import TelomereApiError, TelomereHook
 from telomere_provider.plugins import listener
 from telomere_provider.plugins.plugin import TelomerePlugin
+from telomere_provider.utils.keys import run_key
 
 
 def make_dag(*, tracked=True, timeout=None, scheduled=False):
@@ -44,9 +46,8 @@ def make_dag_run(dag=None, **overrides):
 
 @pytest.fixture
 def hook(monkeypatch):
-    hook = Mock()
-    hook.ensure_lifecycle.return_value = {"id": "lifecycle"}
-    hook.start_run.return_value = {"id": "run-1"}
+    hook = Mock(spec=TelomereHook)
+    hook.start_run.return_value = {"id": "run-1", "key": "manual__1"}
     monkeypatch.setattr(listener, "TelomereHook", Mock(return_value=hook))
     monkeypatch.setattr(listener, "build_airflow_url", Mock(return_value="http://airflow/run"))
     return hook
@@ -90,11 +91,6 @@ def test_running_event_timeout_precedence(
 
     listener.on_dag_run_running(dag_run, "started")
 
-    hook.ensure_lifecycle.assert_called_once_with(
-        name="example.dag",
-        default_timeout_seconds=expected,
-        description="Airflow DAG execution: example",
-    )
     hook.start_run.assert_called_once_with(
         lifecycle_name="example.dag",
         timeout_seconds=expected,
@@ -105,10 +101,25 @@ def test_running_event_timeout_precedence(
             "logical_date": "2026-01-02T00:00:00+00:00",
         },
         url="http://airflow/run",
+        key="manual__1",
+        name="manual__1",
+        on_replace="timeout",
     )
 
 
-def test_running_event_respawns_schedule_from_airflow_deadline(hook, monkeypatch):
+def test_running_event_keys_a_nonconforming_run_id_by_digest(hook):
+    dag_run = make_dag_run(make_dag(), run_id="_custom run")
+
+    listener.on_dag_run_running(dag_run, "started")
+
+    start = hook.start_run.call_args.kwargs
+    assert start["key"] == run_key("_custom run")
+    assert start["key"].startswith("sha256-")
+    assert start["name"] == "_custom run"
+    assert start["tags"]["run_id"] == "_custom run"
+
+
+def test_running_event_starts_schedule_slot_from_airflow_deadline(hook, monkeypatch):
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(
         listener,
@@ -119,11 +130,24 @@ def test_running_event_respawns_schedule_from_airflow_deadline(hook, monkeypatch
 
     listener.on_dag_run_running(dag_run, "started")
 
-    assert hook.ensure_lifecycle.call_args_list[1].kwargs["name"] == "example.schedule"
-    respawn = hook.respawn.call_args.kwargs
-    assert 418 <= respawn["timeout_seconds"] <= 420
-    assert respawn["tags"]["type"] == "schedule"
-    assert respawn["previous_run_resolution"] == "complete"
+    # Two POSTs and nothing else: the DAG run's start, then the schedule's.
+    assert [c[0] for c in hook.method_calls] == ["start_run", "start_run"]
+    schedule = hook.start_run.call_args_list[1].kwargs
+    assert schedule["lifecycle_name"] == "example.schedule"
+    assert schedule["key"] == "schedule"
+    assert schedule["name"] == "after manual__1"
+    assert 418 <= schedule["timeout_seconds"] <= 420
+    assert schedule["tags"]["type"] == "schedule"
+    assert schedule["tags"]["run_id"] == "manual__1"
+    # The default onReplace (complete): the next run started, which is what
+    # the previous schedule run was waiting for.
+    assert "on_replace" not in schedule
+
+
+def test_unschedulable_dag_starts_no_schedule_slot(hook):
+    listener.on_dag_run_running(make_dag_run(make_dag(scheduled=False)), "started")
+
+    assert hook.start_run.call_count == 1
 
 
 def test_schedule_timeout_falls_back_to_interval_then_run_timeout():
@@ -135,34 +159,43 @@ def test_schedule_timeout_falls_back_to_interval_then_run_timeout():
     assert listener._schedule_timeout(dag_run, 100, None) == 400
 
 
-@pytest.mark.parametrize(("succeeded", "action"), [(True, "end_run"), (False, "fail_run")])
-def test_terminal_event_correlates_by_run_id_and_chooses_newest(
-    hook, monkeypatch, succeeded, action
-):
+@pytest.mark.parametrize(
+    ("event", "action", "verdict"),
+    [("on_dag_run_success", "end_run", "succeeded"), ("on_dag_run_failed", "fail_run", "failed")],
+)
+def test_terminal_event_resolves_by_key(hook, monkeypatch, event, action, verdict):
     monkeypatch.setattr(listener, "_is_tracked", Mock(return_value=True))
-    hook.list_runs.return_value = [
-        {"id": "other", "startedAt": "2026-01-04T00:00:00Z", "tags": {"run_id": "x"}},
-        {"id": "old", "startedAt": "2026-01-01T00:00:00Z", "tags": {"run_id": "manual__1"}},
-        {"id": "new", "startedAt": "2026-01-03T00:00:00Z", "tags": {"run_id": "manual__1"}},
-    ]
-    dag_run = make_dag_run(make_dag())
+    dag_run = make_dag_run(make_dag(), run_id="scheduled__2026-12-15T00:00:00+00:00")
 
-    listener._resolve_terminal_run(dag_run, "reason", succeeded=succeeded)
+    getattr(listener, event)(dag_run, "reason")
 
-    hook.list_runs.assert_called_once_with("example.dag", status="running")
+    # One POST by key: no list-and-match lookup.
+    assert [c[0] for c in hook.method_calls] == [action]
     getattr(hook, action).assert_called_once_with(
-        "new", message=f"Airflow DAG run {'succeeded' if succeeded else 'failed'}: reason"
+        "example.dag",
+        "scheduled__2026-12-15T00:00:00+00:00",
+        message=f"Airflow DAG run {verdict}: reason",
     )
+    hook.list_runs.assert_not_called()
 
 
-def test_terminal_event_without_match_warns_and_returns(hook, monkeypatch, caplog):
+def test_terminal_event_with_no_run_on_key_warns_and_returns(hook, monkeypatch, caplog):
     monkeypatch.setattr(listener, "_is_tracked", Mock(return_value=True))
-    hook.list_runs.return_value = []
+    hook.fail_run.side_effect = TelomereApiError("No run", status_code=404)
 
     listener.on_dag_run_failed(make_dag_run(make_dag()), "task_failure")
 
-    assert "No running Telomere run found" in caplog.text
-    hook.fail_run.assert_not_called()
+    assert "No running Telomere run found for example/manual__1" in caplog.text
+
+
+def test_terminal_event_other_api_error_propagates(hook, monkeypatch):
+    # Airflow's listener manager isolates the error; the listener itself
+    # does not hide anything but the no-run 404.
+    monkeypatch.setattr(listener, "_is_tracked", Mock(return_value=True))
+    hook.end_run.side_effect = TelomereApiError("boom", status_code=500)
+
+    with pytest.raises(TelomereApiError):
+        listener.on_dag_run_success(make_dag_run(make_dag()), "success")
 
 
 def test_terminal_event_without_attached_dag_uses_model_tags(monkeypatch):

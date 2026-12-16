@@ -25,6 +25,7 @@ description: |
   processes complete on time. Learn more at https://telomere.modulecollective.com
 
 versions:
+  - 3.0.0
   - 2.0.0
 
 connection-types:
@@ -33,7 +34,7 @@ connection-types:
 
 dependencies:
   - apache-airflow>=3.0,<4
-  - requests>=2.28.0
+  - requests>=2.32
 
 hooks:
   - integration-name: Telomere
