@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from datetime import datetime, timezone
 from typing import Literal
 
 # Telomere's lifecycle name rule: 1-100 ASCII characters, a letter or digit
@@ -21,18 +22,31 @@ _DIGEST_LENGTH = 32
 _TELOMERE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+~=,-]{0,199}")
 
 
-def run_key(run_id: str) -> str:
+def run_key(run_id: str, start_date: datetime) -> str:
     """
-    Return the Telomere key for an Airflow run id.
+    Return the Telomere key for one execution attempt of an Airflow DAG run.
 
-    A run id that already satisfies Telomere's key rule is its own key, so
-    generated ids such as ``scheduled__2026-12-15T00:00:00+00:00`` pass
-    unchanged. Any other id maps to ``sha256-`` plus its hex digest: stable,
+    Airflow keeps the ``run_id`` when a finished DAG run is cleared and runs
+    again, but gives each attempt a new ``DagRun.start_date`` and keeps it
+    until that attempt ends. The key is therefore the candidate
+    ``<run_id>@<start_date>``, with the start date in UTC, six fractional
+    digits and ``+00:00``, e.g.
+    ``scheduled__2026-12-15T00:00:00+00:00@2026-12-15T00:00:03.120456+00:00``.
+    A candidate that satisfies Telomere's key rule is the key; any other
+    (a run id starting with ``_``, or a candidate over 200 characters) maps to
+    ``sha256-`` plus the hex digest of the whole candidate. Both are stable,
     so a terminal event in another process computes the same key.
+
+    A missing or naive start date cannot identify an attempt and raises
+    ``ValueError``; the caller decides what to do without a key.
     """
-    if _TELOMERE_KEY.fullmatch(run_id):
-        return run_id
-    return "sha256-" + hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    if start_date is None or start_date.utcoffset() is None:
+        raise ValueError(f"run {run_id!r} has no timezone-aware start date: {start_date!r}")
+    stamp = start_date.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    candidate = f"{run_id}@{stamp}"
+    if _TELOMERE_KEY.fullmatch(candidate):
+        return candidate
+    return "sha256-" + hashlib.sha256(candidate.encode("utf-8")).hexdigest()
 
 
 def safe_lifecycle_name(candidate: str, kind: Literal["dag", "schedule", "task"]) -> str:

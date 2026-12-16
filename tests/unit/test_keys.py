@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -11,8 +12,54 @@ from telomere_provider.utils.keys import dag_lifecycle_name, run_key, safe_lifec
 TELOMERE_KEY_RULE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+~=,-]{0,199}$")
 
 
-def _digest(run_id):
-    return "sha256-" + hashlib.sha256(run_id.encode()).hexdigest()
+UTC = timezone.utc
+START = datetime(2026, 12, 16, 3, 1, 30, 123456, tzinfo=UTC)
+STAMP = "2026-12-16T03:01:30.123456+00:00"
+
+
+def _digest(candidate):
+    return "sha256-" + hashlib.sha256(candidate.encode()).hexdigest()
+
+
+# Keys are addresses shared by the scheduler and the API server, so the
+# examples are pinned literally; the digests were computed with sha256sum.
+PINNED_KEYS = [
+    (
+        "scheduled__2026-12-15T00:00:00+00:00",
+        START,
+        "scheduled__2026-12-15T00:00:00+00:00@2026-12-16T03:01:30.123456+00:00",
+    ),
+    (
+        "manual__2026-12-16T03:01:29.174739+00:00",
+        datetime(2026, 12, 16, 3, 1, 30, tzinfo=UTC),
+        # Six fractional digits even on a whole second.
+        "manual__2026-12-16T03:01:29.174739+00:00@2026-12-16T03:01:30.000000+00:00",
+    ),
+    (
+        "_custom run",
+        START,
+        "sha256-578e90f7f1d4e1f0406bc506884d1436b9e41de9588f12cc92233a2e57fd4ac9",
+    ),
+    (
+        # 167 + "@" + 32 = 200 characters: the candidate is the key.
+        "r" * 167,
+        datetime(2026, 12, 16, 3, 1, 30, tzinfo=UTC),
+        "r" * 167 + "@2026-12-16T03:01:30.000000+00:00",
+    ),
+    (
+        # 201 characters: the whole candidate is hashed.
+        "r" * 168,
+        datetime(2026, 12, 16, 3, 1, 30, tzinfo=UTC),
+        "sha256-f91567863156e96a812e74798e54ff67ac65b1a2382bec0a14a67545cce9f810",
+    ),
+]
+
+
+@pytest.mark.parametrize(("run_id", "start_date", "expected"), PINNED_KEYS)
+def test_run_key_pins(run_id, start_date, expected):
+    key = run_key(run_id, start_date)
+    assert key == expected
+    assert TELOMERE_KEY_RULE.match(key)
 
 
 @pytest.mark.parametrize(
@@ -21,11 +68,11 @@ def _digest(run_id):
         "scheduled__2026-12-15T00:00:00+00:00",
         "manual__2026-12-16T03:01:29.174739+00:00",
         "asset_triggered__2026-12-15T00:00:00+00:00",
-        "a" * 200,
+        "a" * 167,
     ],
 )
-def test_conforming_run_id_is_its_own_key(run_id):
-    assert run_key(run_id) == run_id
+def test_conforming_candidate_is_its_own_key(run_id):
+    assert run_key(run_id, START) == f"{run_id}@{STAMP}"
 
 
 @pytest.mark.parametrize(
@@ -33,21 +80,47 @@ def test_conforming_run_id_is_its_own_key(run_id):
     [
         "_leading_underscore",  # allowed by Airflow's default pattern
         "-leading-dash",
-        "a" * 201,  # Telomere allows 200, Airflow's column 250
+        "a" * 168,  # a 201-character candidate; Airflow's run id column holds 250
+        "a" * 250,
         "has space",
         "slash/inside",
         "trailing-newline\n",
     ],
 )
-def test_nonconforming_run_id_hashes(run_id):
-    key = run_key(run_id)
-    assert key == _digest(run_id)
+def test_nonconforming_candidate_hashes_whole(run_id):
+    key = run_key(run_id, START)
+    assert key == _digest(f"{run_id}@{STAMP}")
     assert TELOMERE_KEY_RULE.match(key)
 
 
+@pytest.mark.parametrize(
+    "offset", [timedelta(0), timedelta(hours=5, minutes=30), timedelta(hours=-8)]
+)
+def test_same_instant_in_any_offset_gives_one_key(offset):
+    local = START.astimezone(timezone(offset))
+    assert run_key("manual__1", local) == f"manual__1@{STAMP}"
+
+
+def test_one_microsecond_apart_is_another_attempt():
+    later = START + timedelta(microseconds=1)
+    assert run_key("manual__1", START) != run_key("manual__1", later)
+    assert run_key("manual__1", later).endswith("@2026-12-16T03:01:30.123457+00:00")
+    assert run_key("_x", START) != run_key("_x", later)
+
+
+def test_equal_start_on_different_run_ids_differ():
+    assert run_key("manual__1", START) != run_key("manual__2", START)
+    assert run_key("_x", START) != run_key("_y", START)
+
+
 def test_same_input_same_key():
-    assert run_key("_x") == run_key("_x")
-    assert run_key("_x") != run_key("_y")
+    assert run_key("_x", START) == run_key("_x", START)
+
+
+@pytest.mark.parametrize("start_date", [None, datetime(2026, 12, 16, 3, 1, 30)])
+def test_missing_or_naive_start_date_has_no_key(start_date):
+    with pytest.raises(ValueError, match="no timezone-aware start date"):
+        run_key("manual__1", start_date)
 
 
 # Telomere's lifecycle name rule (shared/src/validation/lifecycle.ts).

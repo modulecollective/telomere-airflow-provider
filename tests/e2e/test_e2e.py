@@ -2,15 +2,19 @@
 Tier 3: real Airflow scheduler, provider listener, and Telomere API.
 
 Pure HTTP: these tests import neither Airflow nor the provider. A DAG run's
-Telomere run is found by key: lifecycle ``<dag_id>.dag``, key the Airflow run
-id. Run ids the REST API generates (``manual__<timestamp>``) satisfy
-Telomere's key rule, so the provider uses them unchanged. A DAG ID too long
-for those names is addressed by the fallback rule, derived here by hand.
+Telomere run is found by key: lifecycle ``<dag_id>.dag``, key
+``<run_id>@<start_date>`` for the attempt, with the start date Airflow's REST
+API reports, in UTC with six fractional digits. For run ids the REST API
+generates (``manual__<timestamp>``) that candidate satisfies Telomere's key
+rule, so it is the key. Keys and the fallback lifecycle names for a long DAG
+ID are derived here by hand, independently of the provider.
 """
 
 import hashlib
 import os
+import re
 import time
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 import pytest
@@ -28,6 +32,18 @@ AIRFLOW_BASE_URL = os.environ.get("AIRFLOW_BASE_URL", "http://localhost:8080")
 TELOMERE_BASE_URL = "https://telomere.modulecollective.com"
 
 TERMINAL_DAGRUN_STATES = {"success", "failed"}
+TELOMERE_KEY_RULE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+~=,-]{0,199}")
+
+
+def attempt_key(run_id, start_date):
+    """Telomere key of one attempt: ``<run_id>@<UTC start>``, else its SHA-256."""
+    instant = datetime.fromisoformat(start_date).astimezone(timezone.utc)
+    candidate = f"{run_id}@{instant.strftime('%Y-%m-%dT%H:%M:%S.%f')}+00:00"
+    if TELOMERE_KEY_RULE.fullmatch(candidate):
+        return candidate
+    return "sha256-" + hashlib.sha256(candidate.encode()).hexdigest()
+
+
 COMPLETED_STATES = {"completed"}
 ALERTING_STATES = {"failed", "timedout", "timed_out", "timeout"}
 
@@ -96,6 +112,22 @@ class AirflowClient:
         resp.raise_for_status()
         return resp.json()["dag_run_id"]
 
+    def wait_for_start(self, dag_id, run_id, *, not_start=None, timeout=300):
+        """Wait until the DAG run has a start date other than ``not_start``; return it."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            resp = self.session.get(self._url(f"/dags/{dag_id}/dagRuns/{run_id}"), timeout=30)
+            resp.raise_for_status()
+            start_date = resp.json()["start_date"]
+            if start_date is not None and start_date != not_start:
+                return start_date
+            time.sleep(1)
+        raise TimeoutError(f"dag run {dag_id}/{run_id} never got a new start date")
+
+    def attempt_key(self, dag_id, run_id):
+        """The Telomere key of the DAG run's current attempt."""
+        return attempt_key(run_id, self.wait_for_start(dag_id, run_id))
+
     def wait_for_dagrun(self, dag_id, run_id, timeout=300):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -161,8 +193,8 @@ class TelomereClient:
             time.sleep(3)
         raise TimeoutError(f"no new Telomere run on {lifecycle} / {key}")
 
-    def find_dag_run(self, dag_id, airflow_run_id, timeout=120):
-        return self.wait_for_key(f"{dag_id}.dag", airflow_run_id, timeout=timeout)
+    def find_dag_run(self, dag_id, key, timeout=120):
+        return self.wait_for_key(f"{dag_id}.dag", key, timeout=timeout)
 
     def wait_for_run_state(self, run_id, states, timeout=120):
         deadline = time.monotonic() + timeout
@@ -199,21 +231,24 @@ def telomere():
 def test_success_reports_completed(airflow, telomere):
     airflow_run_id = airflow.trigger("e2e_success")
     assert airflow.wait_for_dagrun("e2e_success", airflow_run_id) == "success"
-    telomere_run_id = telomere.find_dag_run("e2e_success", airflow_run_id)["id"]
+    key = airflow.attempt_key("e2e_success", airflow_run_id)
+    telomere_run_id = telomere.find_dag_run("e2e_success", key)["id"]
     assert telomere.wait_for_run_state(telomere_run_id, COMPLETED_STATES, timeout=60)
 
 
 def test_midgraph_failure_reports_failed(airflow, telomere):
     airflow_run_id = airflow.trigger("e2e_midgraph_fail")
     assert airflow.wait_for_dagrun("e2e_midgraph_fail", airflow_run_id) == "failed"
-    telomere_run_id = telomere.find_dag_run("e2e_midgraph_fail", airflow_run_id)["id"]
+    key = airflow.attempt_key("e2e_midgraph_fail", airflow_run_id)
+    telomere_run_id = telomere.find_dag_run("e2e_midgraph_fail", key)["id"]
     state = telomere.wait_for_run_state(telomere_run_id, ALERTING_STATES, timeout=60)
     assert state not in COMPLETED_STATES
 
 
 def test_dagrun_timeout_reports_failed(airflow, telomere):
     airflow_run_id = airflow.trigger("e2e_timeout_net")
-    telomere_run_id = telomere.find_dag_run("e2e_timeout_net", airflow_run_id)["id"]
+    key = airflow.attempt_key("e2e_timeout_net", airflow_run_id)
+    telomere_run_id = telomere.find_dag_run("e2e_timeout_net", key)["id"]
     assert airflow.wait_for_dagrun("e2e_timeout_net", airflow_run_id) == "failed"
     state = telomere.wait_for_run_state(telomere_run_id, ALERTING_STATES, timeout=60)
     assert state not in COMPLETED_STATES
@@ -225,30 +260,43 @@ def test_concurrent_runs_resolve_their_own_runs(airflow, telomere):
     assert airflow.wait_for_dagrun("e2e_success", first) == "success"
     assert airflow.wait_for_dagrun("e2e_success", second) == "success"
 
-    telomere_first = telomere.find_dag_run("e2e_success", first)["id"]
-    telomere_second = telomere.find_dag_run("e2e_success", second)["id"]
+    telomere_first = telomere.find_dag_run(
+        "e2e_success", airflow.attempt_key("e2e_success", first)
+    )["id"]
+    telomere_second = telomere.find_dag_run(
+        "e2e_success", airflow.attempt_key("e2e_success", second)
+    )["id"]
     assert telomere_first != telomere_second
     assert telomere.wait_for_run_state(telomere_first, COMPLETED_STATES, timeout=60)
     assert telomere.wait_for_run_state(telomere_second, COMPLETED_STATES, timeout=60)
 
 
-def test_cleared_dagrun_reruns_on_the_same_key(airflow, telomere):
+def test_cleared_dagrun_reruns_on_its_own_key(airflow, telomere):
+    lifecycle = "e2e_success.dag"
     airflow_run_id = airflow.trigger("e2e_success")
     assert airflow.wait_for_dagrun("e2e_success", airflow_run_id) == "success"
-    first = telomere.find_dag_run("e2e_success", airflow_run_id)
+    first_start = airflow.wait_for_start("e2e_success", airflow_run_id)
+    first_key = attempt_key(airflow_run_id, first_start)
+    first = telomere.find_dag_run("e2e_success", first_key)
     assert first["name"] == airflow_run_id
     assert telomere.wait_for_run_state(first["id"], COMPLETED_STATES, timeout=60)
 
+    # The re-run keeps the run id; the scheduler gives it a new start date.
     airflow.clear("e2e_success", airflow_run_id)
-    second = telomere.wait_for_key("e2e_success.dag", airflow_run_id, not_id=first["id"])
+    second_start = airflow.wait_for_start("e2e_success", airflow_run_id, not_start=first_start)
+    second_key = attempt_key(airflow_run_id, second_start)
+    assert second_key != first_key
+    second = telomere.wait_for_key(lifecycle, second_key)
+    assert second["id"] != first["id"]
+    assert second["name"] == airflow_run_id
     assert airflow.wait_for_dagrun("e2e_success", airflow_run_id) == "success"
     assert telomere.wait_for_run_state(second["id"], COMPLETED_STATES, timeout=60)
 
-    # The earlier attempt stays as recorded; the lifecycle holds both.
-    assert _run_state(telomere.get_run(first["id"])) == "completed"
-    runs = telomere.runs_on_key("e2e_success.dag", airflow_run_id)
-    assert sorted(run["id"] for run in runs) == sorted([first["id"], second["id"]])
-    assert {_run_state(run) for run in runs} == {"completed"}
+    # Each attempt is the only run on its own key, the earlier one as recorded.
+    after = telomere.get_by_key(lifecycle, first_key)
+    assert (after["id"], _run_state(after)) == (first["id"], "completed")
+    assert [run["id"] for run in telomere.runs_on_key(lifecycle, first_key)] == [first["id"]]
+    assert [run["id"] for run in telomere.runs_on_key(lifecycle, second_key)] == [second["id"]]
 
 
 def _fallback(kind, candidate):
@@ -301,7 +349,7 @@ def test_schedule_monitor_moves_along_one_key(airflow, telomere, scenario):
         # execution lifecycle, keyed by the Airflow run id.
         first_run_id = first["name"].removeprefix("after ")
         assert airflow.wait_for_dagrun(dag_id, first_run_id) == "success"
-        execution_run = telomere.wait_for_key(execution, first_run_id)
+        execution_run = telomere.wait_for_key(execution, airflow.attempt_key(dag_id, first_run_id))
         assert execution_run["tags"]["dag_id"] == dag_id
         assert telomere.wait_for_run_state(execution_run["id"], COMPLETED_STATES, timeout=60)
 

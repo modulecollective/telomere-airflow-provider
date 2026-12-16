@@ -154,6 +154,18 @@ class TestResolveRun:
         assert post.last_request.json() == {"message": "msg"}
 
     @pytest.mark.parametrize("action", ["end", "fail"])
+    def test_attempt_key_is_percent_encoded(self, hook, requests_mock, action):
+        # A 4.0 attempt key carries "@" besides ":" and "+".
+        key = "manual__1@2026-12-16T03:01:30.123456+00:00"
+        encoded = "manual__1%402026-12-16T03%3A01%3A30.123456%2B00%3A00"
+        post = requests_mock.post(
+            f"{BASE}/api/lifecycles/foo.dag/runs/{encoded}/{action}", json={"key": key}
+        )
+        method = hook.end_run if action == "end" else hook.fail_run
+        method("foo.dag", key)
+        assert post.last_request.path_url == f"/api/lifecycles/foo.dag/runs/{encoded}/{action}"
+
+    @pytest.mark.parametrize("action", ["end", "fail"])
     def test_409_is_success(self, hook, requests_mock, action):
         # 409: the key's run is already completed or failed. A retried
         # finalize treats that as success rather than raising.

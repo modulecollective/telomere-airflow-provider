@@ -146,6 +146,18 @@ with DAG(
 track(dag_scheduled)
 
 
+# Row 23: a schedulable DAG that fails. A failure whose start was lost is
+# recorded late on the execution lifecycle; the schedule monitor is left alone.
+with DAG(
+    "matrix_scheduled_fails",
+    schedule=timedelta(hours=1),
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+) as dag_scheduled_fails:
+    PythonOperator(task_id="a", python_callable=boom)
+track(dag_scheduled_fails)
+
+
 # Row 15: a schedulable DAG whose ID has 92 letters. "<dag_id>.dag" (96
 # characters) is a valid Telomere name; "<dag_id>.schedule" (101) is not, so
 # only the schedule monitor moves to a fallback lifecycle.

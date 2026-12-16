@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -60,7 +61,13 @@ class FakeTelomere:
     - fail: 200 when it is running, 409 otherwise, 404 when there is none.
 
     Starts or resolutions can be taken "down" (ConnectionError) to simulate
-    API outages.
+    API outages. The next start(s) on one lifecycle can be lost before the
+    fake stores them (``lose_next_start``), stored with the reply lost
+    (``lose_next_start_reply``), or stored and timed out before any verdict
+    arrives (``time_out_next_start``; the fake has no clock). A
+    ``resolve_fault(action, key, latest_run)`` returning True turns that end
+    or fail into a ConnectionError. ``exchanges`` logs every start and
+    resolution with its outcome: the HTTP status, or "lost".
     """
 
     def __init__(self, requests_mock):
@@ -70,6 +77,11 @@ class FakeTelomere:
         self.unexpected: list[str] = []
         self.starts_down = False
         self.resolves_down = False
+        self._lose_start: Counter[str] = Counter()
+        self._lose_reply: Counter[str] = Counter()
+        self._time_out: Counter[str] = Counter()
+        self.resolve_fault = None
+        self.exchanges: list[dict] = []
         self._next_run = 0
         self._resolved: list[tuple[str, str]] = []
         self._attempted: list[tuple[str, str]] = []
@@ -91,11 +103,41 @@ class FakeTelomere:
         matches = [run for run in self.runs if run["lifecycle"] == lifecycle and run["key"] == key]
         return matches[-1] if matches else None
 
+    def lose_next_start(self, lifecycle, times=1):
+        self._lose_start[lifecycle] += times
+
+    def lose_next_start_reply(self, lifecycle):
+        self._lose_reply[lifecycle] += 1
+
+    def time_out_next_start(self, lifecycle):
+        self._time_out[lifecycle] += 1
+
+    @staticmethod
+    def _take(counter, lifecycle):
+        if counter[lifecycle] > 0:
+            counter[lifecycle] -= 1
+            return True
+        return False
+
+    def _log(self, lifecycle, key, action, outcome, body):
+        self.exchanges.append(
+            {"lifecycle": lifecycle, "key": key, "action": action, "outcome": outcome, "body": body}
+        )
+
     def _start_run(self, request, context):
-        if self.starts_down:
-            raise requests.exceptions.ConnectionError("induced: start down")
         lifecycle = self._segments(request)[3]
         body = request.json()
+        if self.starts_down or self._take(self._lose_start, lifecycle):
+            self._log(lifecycle, body.get("key"), "start", "lost", body)
+            raise requests.exceptions.ConnectionError("induced: start down")
+        response = self._store_start(lifecycle, body, context)
+        if context.status_code == 201 and self._take(self._lose_reply, lifecycle):
+            self._log(lifecycle, body.get("key"), "start", "lost", body)
+            raise requests.exceptions.ConnectionError("induced: start reply lost")
+        self._log(lifecycle, body.get("key"), "start", context.status_code, body)
+        return response
+
+    def _store_start(self, lifecycle, body, context):
         if lifecycle not in self.lifecycles:
             if "timeoutSeconds" not in body:
                 context.status_code = 404
@@ -130,25 +172,33 @@ class FakeTelomere:
             "tags": body.get("tags", {}),
         }
         self.runs.append(run)
+        if self._take(self._time_out, lifecycle):
+            run["status"] = "timeout"
         context.status_code = 201
         return {**run, "replaced": replaced}
 
     def _resolve_run(self, request, context):
         lifecycle, key, action = RESOLVE_PATH.fullmatch(urlsplit(request.url).path).groups()
         lifecycle, key = unquote(lifecycle), unquote(key)
+        body = request.json() if request.body else {}
         self._attempted.append((action, key))
-        if self.resolves_down:
-            raise requests.exceptions.ConnectionError("induced: resolve down")
         run = self._latest(lifecycle, key)
+        if self.resolves_down or (self.resolve_fault and self.resolve_fault(action, key, run)):
+            self._log(lifecycle, key, action, "lost", body)
+            raise requests.exceptions.ConnectionError("induced: resolve down")
         if run is None:
             context.status_code = 404
+            self._log(lifecycle, key, action, 404, body)
             return {"error": "No run with this key"}
         allowed = {"running", "timeout"} if action == "end" else {"running"}
         if run["status"] not in allowed:
             context.status_code = 409
+            self._log(lifecycle, key, action, 409, body)
             return {"error": f"Run is {run['status']}"}
         run["status"] = "completed" if action == "end" else "failed"
+        run["message"] = body.get("message")
         self._resolved.append((action, key))
+        self._log(lifecycle, key, action, 200, body)
         return run
 
     def runs_on(self, lifecycle, key):

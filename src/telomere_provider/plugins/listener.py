@@ -3,10 +3,17 @@ Track opted-in DAG runs from Airflow's scheduler-computed state.
 
 Every DAG-run event addresses its Telomere run as lifecycle
 ``dag_lifecycle_name(dag_id, "dag")`` (``<dag_id>.dag`` whenever Telomere
-accepts that name), key ``run_key(run_id)``. The schedule monitor lives on
+accepts that name), key ``run_key(run_id, start_date)``: one key per
+execution attempt, because a cleared DAG run keeps its ``run_id`` but gets a
+new ``start_date``. The schedule monitor lives on
 ``dag_lifecycle_name(dag_id, "schedule")``. Nothing is remembered between
 events, so a terminal event in another process, concurrent runs of one DAG,
-and a cleared DAG run that runs again all find the right run.
+and a cleared DAG run that runs again all find the right run, and a re-run
+never resolves an earlier attempt's record.
+
+A failure whose attempt has no record (its start was lost) is still
+reported: the listener starts the attempt's run late and fails it at once.
+A success with no record is only logged.
 """
 
 from __future__ import annotations
@@ -85,8 +92,8 @@ def _is_tracked(dag_run: Any) -> bool:
     return TELOMERE_DAG_TAG in tags
 
 
-def _run_timeout(dag_run: Any, dag: Any) -> int:
-    if dag.dagrun_timeout is not None:
+def _run_timeout(dag_run: Any, dag: Any | None) -> int:
+    if dag is not None and dag.dagrun_timeout is not None:
         return int(dag.dagrun_timeout.total_seconds())
     if (
         dag_run.data_interval_start is not None
@@ -137,54 +144,104 @@ def _start_schedule(
     )
 
 
+def _attempt_key(dag_run: Any) -> str | None:
+    """
+    Return the Telomere key of this execution attempt, or None to skip the event.
+
+    Only ``DagRun.start_date`` tells one attempt of a run id from the next.
+    Without a timezone-aware one there is no key to guess: not the clock, the
+    logical date or a 3.x key.
+    """
+    start_date = getattr(dag_run, "start_date", None)
+    try:
+        return run_key(dag_run.run_id, start_date)
+    except ValueError:
+        log.warning(
+            "Not tracking %s/%s in Telomere: no timezone-aware start date (%r) identifies "
+            "this attempt",
+            dag_run.dag_id,
+            dag_run.run_id,
+            start_date,
+        )
+        return None
+
+
+def _start_execution(hook: TelomereHook, dag_run: Any, key: str, dag: Any | None) -> dict[str, Any]:
+    """
+    Start the attempt's run on the DAG's execution lifecycle.
+
+    Every start carries a timeout, so it also creates the lifecycle on first
+    use. A run still running on this very key belongs to the same attempt
+    (its start was sent twice); how that one ends is unknown, so it is
+    replaced as timed out, never as completed.
+    """
+    return hook.start_run(
+        lifecycle_name=dag_lifecycle_name(dag_run.dag_id, "dag"),
+        timeout_seconds=_run_timeout(dag_run, dag),
+        tags=_run_tags(dag_run),
+        url=build_airflow_url(dag_run.dag_id, dag_run.run_id),
+        key=key,
+        name=dag_run.run_id,
+        on_replace="timeout",
+    )
+
+
 @hookimpl
 def on_dag_run_running(dag_run: Any, msg: str) -> None:
     """Start Telomere execution and schedule runs for an opted-in DAG."""
     dag = dag_run.get_dag()
     if TELOMERE_DAG_TAG not in dag.tags:
         return
+    key = _attempt_key(dag_run)
+    if key is None:
+        return
 
-    lifecycle_name = dag_lifecycle_name(dag_run.dag_id, "dag")
-    timeout_seconds = _run_timeout(dag_run, dag)
-    tags = _run_tags(dag_run)
-    url = build_airflow_url(dag_run.dag_id, dag_run.run_id)
     hook = TelomereHook()
-    # The key is only still running here when an earlier attempt's verdict
-    # never reached Telomere and the DAG run was then cleared. How that
-    # attempt ended is unknown, so it is replaced as timed out: a lost report
-    # degrades to a timeout alert, never to a false success.
-    run = hook.start_run(
-        lifecycle_name=lifecycle_name,
-        timeout_seconds=timeout_seconds,
-        tags=tags,
-        url=url,
-        key=run_key(dag_run.run_id),
-        name=dag_run.run_id,
-        on_replace="timeout",
-    )
+    run = _start_execution(hook, dag_run, key, dag)
     log.info("Started Telomere run %s for DAG %s", run["id"], dag_run.dag_id)
 
     if dag.timetable.can_be_scheduled:
-        _start_schedule(hook, dag_run, timeout_seconds, tags, url)
+        _start_schedule(
+            hook,
+            dag_run,
+            _run_timeout(dag_run, dag),
+            _run_tags(dag_run),
+            build_airflow_url(dag_run.dag_id, dag_run.run_id),
+        )
 
 
 def _resolve_terminal_run(dag_run: Any, msg: str, *, succeeded: bool) -> None:
     if not _is_tracked(dag_run):
         return
+    key = _attempt_key(dag_run)
+    if key is None:
+        return
 
     lifecycle_name = dag_lifecycle_name(dag_run.dag_id, "dag")
-    key = run_key(dag_run.run_id)
     hook = TelomereHook()
+    message = f"Airflow DAG run {'succeeded' if succeeded else 'failed'}: {msg}"
+    resolve = hook.end_run if succeeded else hook.fail_run
     try:
-        if succeeded:
-            hook.end_run(lifecycle_name, key, message=f"Airflow DAG run succeeded: {msg}")
-        else:
-            hook.fail_run(lifecycle_name, key, message=f"Airflow DAG run failed: {msg}")
+        resolve(lifecycle_name, key, message=message)
+        return
     except TelomereApiError as e:
         if e.status_code != 404:
             raise
-        # The start never landed, so there is nothing to resolve.
+    # 404: Telomere had no run on this attempt's key, so its start was lost.
+    if succeeded:
         log.warning("No running Telomere run found for %s/%s", dag_run.dag_id, dag_run.run_id)
+        return
+    # A failure must not go unrecorded: start the attempt's run now and fail
+    # it with the same message. Once, with no retry; an error from either
+    # call goes to Airflow's listener manager, and a start that landed keeps
+    # its timeout. The schedule monitor is not touched from a terminal event.
+    log.warning(
+        "No Telomere run found for failed DAG run %s/%s; starting one to record the failure",
+        dag_run.dag_id,
+        dag_run.run_id,
+    )
+    _start_execution(hook, dag_run, key, _attached_dag(dag_run))
+    hook.fail_run(lifecycle_name, key, message=message)
 
 
 @hookimpl
