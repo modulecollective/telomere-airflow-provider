@@ -14,18 +14,21 @@ alert), never resolve it wrongly. A start that never reached Telomere leaves
 nothing to time out; rows 9 and 9b pin that gap (README.md#tracking-guarantee).
 """
 
+import hashlib
 import importlib.util
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
+import requests
 from airflow import settings
 from airflow.models.dagrun import DagRun
 from airflow.utils.sqlalchemy import prohibit_commit
 from airflow.utils.state import DagRunState, TaskInstanceState
 from sqlalchemy import select
 
+from telomere_provider.hooks.telomere import TelomereHook
 from telomere_provider.plugins import listener
 from telomere_provider.utils.keys import run_key
 
@@ -260,3 +263,83 @@ class TestSchedulerTransaction:
         (_, schedule) = telomere.runs_on("matrix_scheduled.schedule", "schedule")
         assert schedule["status"] == "running"
         assert schedule["tags"]["type"] == "schedule"
+
+
+class TestLifecycleNameLimits:
+    def test_fake_refuses_to_create_an_invalid_lifecycle(self, telomere):
+        # Telomere checks a missing lifecycle's name before creating it: 400,
+        # nothing created. Without timeoutSeconds it is still the 404.
+        base = f"{TelomereHook.BASE_URL}/api/lifecycles"
+        long_name = "a" * 101
+        resp = requests.post(f"{base}/{long_name}/runs", json={"timeoutSeconds": 60})
+        assert resp.status_code == 400
+        resp = requests.post(f"{base}/_daily.dag/runs", json={"timeoutSeconds": 60})
+        assert resp.status_code == 400
+        resp = requests.post(f"{base}/{long_name}/runs", json={})
+        assert resp.status_code == 404
+        assert telomere.lifecycles == set()
+        assert telomere.runs == []
+        resp = requests.post(f"{base}/{'a' * 100}/runs", json={"timeoutSeconds": 60})
+        assert resp.status_code == 201
+
+    def test_row15_long_scheduled_dag_keeps_its_schedule_monitor(self, telomere):
+        # A 92-letter DAG ID: "<id>.dag" is 96 characters and stays literal;
+        # "<id>.schedule" is 101 and Telomere refuses it. 3.0.0 lost the
+        # monitor silently; the fallback lifecycle keeps it.
+        dag_id = dags.LONG_SCHEDULED_DAG_ID
+        assert len(dag_id) == 92
+        execution = f"{dag_id}.dag"
+        candidate = f"{dag_id}.schedule"
+        monitor = "schedule-{}-{}".format(
+            dag_id[:58], hashlib.sha256(candidate.encode()).hexdigest()[:32]
+        )
+
+        first_date = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        first = run_dag(dags.dag_long_scheduled, logical_date=first_date, run_after=first_date)
+        assert first.state == DagRunState.SUCCESS
+        (execution_run,) = telomere.runs_on(execution, run_key(first.run_id))
+        assert execution_run["status"] == "completed"
+        assert telomere.resolutions() == [("end", run_key(first.run_id))]
+        (monitor_run,) = telomere.runs_on(monitor, "schedule")
+        assert monitor_run["status"] == "running"
+        assert monitor_run["name"] == f"after {first.run_id}"
+        assert monitor_run["tags"]["dag_id"] == dag_id
+        assert monitor_run["tags"]["type"] == "schedule"
+        assert telomere.lifecycles == {execution, monitor}
+
+        second_date = first_date + timedelta(hours=1)
+        second = run_dag(dags.dag_long_scheduled, logical_date=second_date, run_after=second_date)
+        assert second.state == DagRunState.SUCCESS
+        assert second.run_id != first.run_id
+        monitor_runs = telomere.runs_on(monitor, "schedule")
+        assert [run["status"] for run in monitor_runs] == ["completed", "running"]
+        assert monitor_runs[1]["name"] == f"after {second.run_id}"
+        (second_execution,) = telomere.runs_on(execution, run_key(second.run_id))
+        assert second_execution["status"] == "completed"
+
+    def test_row16_long_dag_task_operator_runs_on_fallback_lifecycles(self, telomere):
+        dag_id = dags.LONG_TASK_DAG_ID
+        assert len(dag_id) == 99
+
+        def fallback(candidate):
+            hint = candidate[:58]
+            return f"task-{hint}-{hashlib.sha256(candidate.encode()).hexdigest()[:32]}"
+
+        default = fallback(f"{dag_id}.t")
+        report = fallback(f"{dag_id}.US report")
+
+        dr = run_dag(dags.dag_long_task)
+        states = ti_states(dr)
+        assert states["t"] == TaskInstanceState.SUCCESS
+        assert states["report"] == TaskInstanceState.FAILED  # its own callable
+        assert telomere.lifecycles == {default, report}
+        (t_run,) = [run for run in telomere.runs if run["lifecycle"] == default]
+        (report_run,) = [run for run in telomere.runs if run["lifecycle"] == report]
+        assert t_run["status"] == "completed"
+        assert report_run["status"] == "failed"
+        assert (t_run["tags"]["dag_id"], t_run["tags"]["task_id"]) == (dag_id, "t")
+        assert report_run["tags"]["task_id"] == "report"
+        # Unkeyed starts: each run is resolved on the key the server issued.
+        assert sorted(telomere.resolutions()) == sorted(
+            [("end", t_run["id"]), ("fail", report_run["id"])]
+        )

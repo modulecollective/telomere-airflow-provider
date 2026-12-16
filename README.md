@@ -55,7 +55,8 @@ The provider's Airflow plugin listens for scheduler-computed DAG-run state
 changes:
 
 - `on_dag_run_running` starts a Telomere run on `<dag_id>.dag`, creating the
-  lifecycle on first use.
+  lifecycle on first use. A DAG ID that makes that name invalid in Telomere
+  gets a fallback name (see [Lifecycle names](#lifecycle-names)).
 - `on_dag_run_success` resolves that run as completed.
 - `on_dag_run_failed` resolves it as failed, including scheduler timeouts and
   all-tasks-deadlocked outcomes.
@@ -95,9 +96,9 @@ does. Listener errors are isolated by Airflow and cannot change a DAG run's
 state, so a Telomere outage never fails your workflow.
 
 **Timeout alerts.** Every start carries a server-side timeout. Once Telomere
-has recorded the start on `<dag_id>.dag`, a run still open at its deadline
-times out and alerts, even if Airflow crashes or the final report never
-arrives. The run timeout is selected in this order:
+has recorded the start on `<dag_id>.dag` (or its fallback), a run still open
+at its deadline times out and alerts, even if Airflow crashes or the final
+report never arrives. The run timeout is selected in this order:
 
 1. the DAG's `dagrun_timeout`;
 2. the data-interval length;
@@ -107,8 +108,9 @@ A DAG run that outlives its Telomere timeout and then succeeds is recorded as
 completed, and Telomere sends its "finished after all" notice. A failure
 after the timeout leaves the run timed out.
 
-Every schedulable DAG also maintains `<dag_id>.schedule`, a single run on the
-key `schedule`, as a separate timer that watches for the next start. Each
+Every schedulable DAG also maintains `<dag_id>.schedule` (or its fallback,
+see [Lifecycle names](#lifecycle-names)), a single run on the key `schedule`,
+as a separate timer that watches for the next start. Each
 recorded DAG-run start, manual runs included, completes the previous monitor
 run and starts a new one whose deadline is Airflow's
 `next_dagrun_create_after` plus five minutes of grace, falling back to the
@@ -142,6 +144,50 @@ latest run on the key, which is the earlier attempt's: a success can then
 complete an earlier timed-out record, so a recovery notice can appear for a
 run that already alerted.
 
+### Lifecycle names
+
+Telomere accepts lifecycle names of 1–100 ASCII characters: letters, digits,
+`.`, `_` and `-`, starting with a letter or digit. Airflow allows DAG and task
+IDs of up to 250 characters, Unicode word characters and a leading `_`, `-`
+or `.`. The provider checks each complete name it would send on its own:
+
+- the DAG run's execution lifecycle, `<dag_id>.dag`;
+- the schedule monitor, `<dag_id>.schedule`;
+- a `TelomereLifecycleOperator` task's lifecycle, `<dag_id>.<task_id>` or its
+  prefixed custom name (see [Task-level tracking](#task-level-tracking)).
+
+A name Telomere accepts is used exactly as before. Any other name is replaced
+by `<kind>-<readable part>-<digest>`, where the kind is `dag`, `schedule` or
+`task`. The readable part is the DAG ID (for `task`, the whole qualified name)
+with each run of characters other than ASCII letters and digits turned into
+one `-`, cut to 58 characters, trimmed of outer hyphens, or `airflow` if
+nothing is left. The digest is the first 32 hex digits of the SHA-256 of the
+complete original name. For DAG `_daily`:
+
+| Lifecycle | Name sent to Telomere |
+| --- | --- |
+| execution | `dag-daily-9bfc96791cd47c34de4714e6816968f4` |
+| schedule monitor | `schedule-daily-362b32faccbc725709f9774a54821924` |
+| task `pay` | `task-daily-pay-68aaed7f3aa0288d437d87060af56c8d` |
+
+Because `.schedule` is longer than `.dag`, a DAG ID of 92 to 96 ASCII
+characters keeps its literal execution lifecycle while its schedule monitor
+moves to a fallback. From 97 characters both use fallbacks.
+
+A fallback name never contains a dot and every literal name does, so a DAG
+cannot take over another DAG's fallback lifecycle. The name is an address
+only: every run still carries the original `dag_id`, `run_id` (and, for a
+task, `task_id`) tags and a link to Airflow, which is where to find the
+Airflow objects behind a fallback lifecycle. Fallback names are stable across
+restarts and provider upgrades.
+
+Before this fix, such a DAG's schedule monitor, execution tracking or task
+tracking silently failed to start, because Telomere refused to create the
+lifecycle. Existing valid names need no migration. Upgrade the scheduler and
+the API server together, since an older API server cannot address a fallback
+execution lifecycle when a run is marked there; workers need the upgrade for
+task-level tracking.
+
 ### Upgrading to 3.0
 
 3.0 moves to Telomere's keyed runs. Telomere removed the routes 2.x used to
@@ -170,7 +216,8 @@ schedule monitor: upgrade to keep tracking working.
 parsing instead of silently changing behavior.
 
 Use `dagrun_timeout` for a per-DAG execution timeout. DAG lifecycle names are
-now always `<dag_id>.dag`, schedule monitoring is automatic for schedulable
+now `<dag_id>.dag` (or, since the lifecycle-name fix, a fallback when Telomere
+refuses that name; see [Lifecycle names](#lifecycle-names)), schedule monitoring is automatic for schedulable
 DAGs, and the listener always uses `telomere_default`. The removed
 `TelomereDAGStartOperator`, `TelomereCanaryOperator`, and
 `TelomereFinalizeOperator` are no longer needed because no tasks are injected.
@@ -197,7 +244,15 @@ critical_task = TelomereLifecycleOperator(
 
 Relative lifecycle names are namespaced by the DAG ID. For example,
 `lifecycle_name="validate"` becomes `<dag_id>.validate`. The value may also be
-a callable that receives the Airflow task context.
+a callable that receives the Airflow task context, or a Jinja template.
+
+The prefix is added before the name is checked against Telomere's rule, so
+`"US report"` and `"sales.US report"` on DAG `sales` address the same
+lifecycle. A default or custom name that Telomere would refuse (over 100
+characters once prefixed, or containing spaces, `/` or non-ASCII characters)
+is sent as a `task-…` fallback; see [Lifecycle names](#lifecycle-names). The
+operator's `lifecycle_name` field and its rendered value are left as written.
+Tasks that use the same custom name still share one lifecycle.
 
 By default, Telomere errors do not fail the task. Set
 `fail_on_telomere_error=True` when inability to record the task should fail

@@ -9,6 +9,7 @@ from typing import Any, Callable
 from airflow.sdk import BaseOperator, Context
 
 from telomere_provider.hooks.telomere import TelomereHook
+from telomere_provider.utils.keys import safe_lifecycle_name
 from telomere_provider.utils.urls import build_airflow_url
 
 
@@ -21,7 +22,13 @@ class TelomereLifecycleOperator(BaseOperator):
     the task completes or fails. Perfect for monitoring critical tasks
     that must complete within specific timeframes.
 
-    :param lifecycle_name: Name for the lifecycle (default: {dag_id}.{task_id})
+    :param lifecycle_name: Name for the lifecycle (default: {dag_id}.{task_id}).
+        A name not already starting with ``<dag_id>.`` gets that prefix. When
+        the prefixed name breaks Telomere's lifecycle name rule (over 100
+        characters, or characters other than ASCII letters, digits, ``.``,
+        ``_`` and ``-``, or a first character that is not a letter or digit),
+        the run goes to ``task-<readable part>-<digest>`` instead; see
+        ``safe_lifecycle_name``. Base tags keep the original DAG and task IDs.
     :param timeout_seconds: Override timeout (default: task timeout or 3600)
     :param tags: Additional tags for the run
     :param telomere_conn_id: Connection ID for Telomere
@@ -69,7 +76,12 @@ class TelomereLifecycleOperator(BaseOperator):
         self._telomere_run: tuple[str, str] | None = None
 
     def _get_lifecycle_name(self, context: Context) -> str:
-        """Get the lifecycle name, evaluating callable if needed."""
+        """
+        Build the qualified lifecycle candidate, evaluating a callable if needed.
+
+        This is the name 3.0.0 sent. ``_start_telomere_run`` passes it through
+        ``safe_lifecycle_name`` before sending, once per try.
+        """
         dag_id = context["dag"].dag_id
 
         if self.lifecycle_name is None:
@@ -125,7 +137,9 @@ class TelomereLifecycleOperator(BaseOperator):
         try:
             hook = TelomereHook(self.telomere_conn_id)
 
-            lifecycle_name = self._get_lifecycle_name(context)
+            # A candidate Telomere would refuse (too long, or characters
+            # outside its name rule) maps to a stable task-<hint>-<digest>.
+            lifecycle_name = safe_lifecycle_name(self._get_lifecycle_name(context), "task")
             timeout_seconds = self._get_timeout_seconds(context)
             tags = self._get_tags(context)
             ti = context["ti"]
