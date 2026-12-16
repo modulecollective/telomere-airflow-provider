@@ -1,4 +1,11 @@
-"""Track opted-in DAG runs from Airflow's scheduler-computed state."""
+"""
+Track opted-in DAG runs from Airflow's scheduler-computed state.
+
+Every DAG-run event addresses its Telomere run as lifecycle ``<dag_id>.dag``,
+key ``run_key(run_id)``. Nothing is remembered between events, so a terminal
+event in another process, concurrent runs of one DAG, and a cleared DAG run
+that runs again all find the right run.
+"""
 
 from __future__ import annotations
 
@@ -9,32 +16,53 @@ from typing import Any
 from airflow.exceptions import AirflowException
 from airflow.listeners import hookimpl
 from airflow.models.dag import DagModel, DagTag
-from airflow.utils.session import NEW_SESSION, provide_session
+from airflow.utils.session import create_session
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
+from sqlalchemy.orm.exc import UnmappedInstanceError
 
-from telomere_provider.hooks.telomere import TelomereHook
+from telomere_provider.hooks.telomere import TelomereApiError, TelomereHook
 from telomere_provider.utils.dag_tracker import TELOMERE_DAG_TAG
+from telomere_provider.utils.keys import run_key
 from telomere_provider.utils.urls import build_airflow_url
 
 DEFAULT_TIMEOUT_SECONDS = 3600
 SCHEDULE_GRACE_SECONDS = 300
+# The schedule monitor has one slot: each DAG run start completes the
+# previous run on it, which is what the previous run was waiting for.
+SCHEDULE_KEY = "schedule"
 
 log = logging.getLogger(__name__)
 
 
-@provide_session
-def _dag_model_metadata(
-    dag_id: str,
-    *,
-    session: Session = NEW_SESSION,
-) -> tuple[set[str], datetime | None]:
-    """Read the metadata needed when no serialized DAG is attached."""
+def _read_dag_model(session: Session, dag_id: str) -> tuple[set[str], datetime | None]:
     tags = set(session.scalars(select(DagTag.name).where(DagTag.dag_id == dag_id)).all())
     next_run = session.scalar(
         select(DagModel.next_dagrun_create_after).where(DagModel.dag_id == dag_id)
     )
     return tags, next_run
+
+
+def _dag_model_metadata(dag_run: Any) -> tuple[set[str], datetime | None]:
+    """
+    Read the DAG's tags and next run time from the metadata DB, never committing.
+
+    Listener events run inside the caller's transaction. The scheduler fires
+    them while holding a guard that raises on any commit of its scoped
+    session, and a commit there crashes the scheduler loop; ``provide_session``
+    and ``create_session()`` would commit exactly that session. So read
+    through the session the DagRun is bound to (which also sees the caller's
+    uncommitted updates), and give a detached DagRun a separate, non-scoped
+    session.
+    """
+    try:
+        session = object_session(dag_run)
+    except UnmappedInstanceError:
+        session = None
+    if session is not None:
+        return _read_dag_model(session, dag_run.dag_id)
+    with create_session(scoped=False) as own_session:
+        return _read_dag_model(own_session, dag_run.dag_id)
 
 
 def _attached_dag(dag_run: Any) -> Any | None:
@@ -51,7 +79,7 @@ def _is_tracked(dag_run: Any) -> bool:
     dag = _attached_dag(dag_run)
     if dag is not None:
         return TELOMERE_DAG_TAG in dag.tags
-    tags, _ = _dag_model_metadata(dag_run.dag_id)
+    tags, _ = _dag_model_metadata(dag_run)
     return TELOMERE_DAG_TAG in tags
 
 
@@ -88,27 +116,22 @@ def _schedule_timeout(dag_run: Any, fallback: int, next_run: datetime | None) ->
     return fallback + SCHEDULE_GRACE_SECONDS
 
 
-def _respawn_schedule(
+def _start_schedule(
     hook: TelomereHook,
     dag_run: Any,
     timeout_seconds: int,
     tags: dict[str, str],
     url: str | None,
 ) -> None:
-    lifecycle_name = f"{dag_run.dag_id}.schedule"
-    hook.ensure_lifecycle(
-        name=lifecycle_name,
-        default_timeout_seconds=timeout_seconds,
-        description=f"Airflow DAG schedule monitor: {dag_run.dag_id}",
-    )
-    _, next_run = _dag_model_metadata(dag_run.dag_id)
-    schedule_tags = {**tags, "type": "schedule"}
-    hook.respawn(
-        lifecycle_name=lifecycle_name,
+    """Start the schedule monitor's run, completing the one the previous DAG run started."""
+    _, next_run = _dag_model_metadata(dag_run)
+    hook.start_run(
+        lifecycle_name=f"{dag_run.dag_id}.schedule",
         timeout_seconds=_schedule_timeout(dag_run, timeout_seconds, next_run),
-        tags=schedule_tags,
+        tags={**tags, "type": "schedule"},
         url=url,
-        previous_run_resolution="complete",
+        key=SCHEDULE_KEY,
+        name=f"after {dag_run.run_id}",
     )
 
 
@@ -124,21 +147,23 @@ def on_dag_run_running(dag_run: Any, msg: str) -> None:
     tags = _run_tags(dag_run)
     url = build_airflow_url(dag_run.dag_id, dag_run.run_id)
     hook = TelomereHook()
-    hook.ensure_lifecycle(
-        name=lifecycle_name,
-        default_timeout_seconds=timeout_seconds,
-        description=f"Airflow DAG execution: {dag_run.dag_id}",
-    )
+    # The key is only still running here when an earlier attempt's verdict
+    # never reached Telomere and the DAG run was then cleared. How that
+    # attempt ended is unknown, so it is replaced as timed out: a lost report
+    # degrades to a timeout alert, never to a false success.
     run = hook.start_run(
         lifecycle_name=lifecycle_name,
         timeout_seconds=timeout_seconds,
         tags=tags,
         url=url,
+        key=run_key(dag_run.run_id),
+        name=dag_run.run_id,
+        on_replace="timeout",
     )
     log.info("Started Telomere run %s for DAG %s", run["id"], dag_run.dag_id)
 
     if dag.timetable.can_be_scheduled:
-        _respawn_schedule(hook, dag_run, timeout_seconds, tags, url)
+        _start_schedule(hook, dag_run, timeout_seconds, tags, url)
 
 
 def _resolve_terminal_run(dag_run: Any, msg: str, *, succeeded: bool) -> None:
@@ -146,27 +171,27 @@ def _resolve_terminal_run(dag_run: Any, msg: str, *, succeeded: bool) -> None:
         return
 
     lifecycle_name = f"{dag_run.dag_id}.dag"
+    key = run_key(dag_run.run_id)
     hook = TelomereHook()
-    running = hook.list_runs(lifecycle_name, status="running")
-    matches = [run for run in running if run.get("tags", {}).get("run_id") == dag_run.run_id]
-    if not matches:
+    try:
+        if succeeded:
+            hook.end_run(lifecycle_name, key, message=f"Airflow DAG run succeeded: {msg}")
+        else:
+            hook.fail_run(lifecycle_name, key, message=f"Airflow DAG run failed: {msg}")
+    except TelomereApiError as e:
+        if e.status_code != 404:
+            raise
+        # The start never landed, so there is nothing to resolve.
         log.warning("No running Telomere run found for %s/%s", dag_run.dag_id, dag_run.run_id)
-        return
-
-    run = max(matches, key=lambda item: item["startedAt"])
-    if succeeded:
-        hook.end_run(run["id"], message=f"Airflow DAG run succeeded: {msg}")
-    else:
-        hook.fail_run(run["id"], message=f"Airflow DAG run failed: {msg}")
 
 
 @hookimpl
 def on_dag_run_success(dag_run: Any, msg: str) -> None:
-    """Resolve the matching Telomere run from Airflow's success verdict."""
+    """Resolve the DAG run's Telomere run as completed."""
     _resolve_terminal_run(dag_run, msg, succeeded=True)
 
 
 @hookimpl
 def on_dag_run_failed(dag_run: Any, msg: str) -> None:
-    """Resolve the matching Telomere run from Airflow's failure verdict."""
+    """Resolve the DAG run's Telomere run as failed."""
     _resolve_terminal_run(dag_run, msg, succeeded=False)

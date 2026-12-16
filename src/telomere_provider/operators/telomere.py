@@ -65,7 +65,8 @@ class TelomereLifecycleOperator(BaseOperator):
         self.python_callable = python_callable
         self.op_args = op_args or []
         self.op_kwargs = op_kwargs or {}
-        self._run_id: str | None = None
+        # The started Telomere run, as (lifecycle name, run key).
+        self._telomere_run: tuple[str, str] | None = None
 
     def _get_lifecycle_name(self, context: Context) -> str:
         """Get the lifecycle name, evaluating callable if needed."""
@@ -130,23 +131,23 @@ class TelomereLifecycleOperator(BaseOperator):
             ti = context["ti"]
             url = build_airflow_url(ti.dag_id, ti.run_id, task_id=ti.task_id)
 
-            # Ensure lifecycle exists
-            hook.ensure_lifecycle(
-                name=lifecycle_name,
-                default_timeout_seconds=timeout_seconds,
-                description=f"Airflow task: {context['dag'].dag_id}.{context['task'].task_id}",
-            )
+            name = context["run_id"]
+            map_index = getattr(ti, "map_index", -1)
+            if isinstance(map_index, int) and map_index >= 0:
+                name = f"{name}[{map_index}]"
 
-            # Start run
+            # The start carries timeout_seconds, so it creates the lifecycle
+            # if needed. No key is sent: the server keys the run by its id.
             run = hook.start_run(
                 lifecycle_name=lifecycle_name,
                 timeout_seconds=timeout_seconds,
                 tags=tags,
                 url=url,
+                name=name,
             )
 
-            self._run_id = run["id"]
-            self.log.info("Started Telomere run %s for lifecycle %s", self._run_id, lifecycle_name)
+            self._telomere_run = (lifecycle_name, run["key"])
+            self.log.info("Started Telomere run %s for lifecycle %s", run["key"], lifecycle_name)
 
         except Exception as e:
             self.log.error("Failed to start Telomere run: %s", e)
@@ -157,22 +158,23 @@ class TelomereLifecycleOperator(BaseOperator):
         self, context: Context, success: bool, error: Exception | None = None
     ) -> None:
         """End Telomere run for this task."""
-        if not self._run_id:
+        if not self._telomere_run:
             return
+        lifecycle_name, key = self._telomere_run
 
         try:
             hook = TelomereHook(self.telomere_conn_id)
 
             if success:
-                hook.end_run(self._run_id, message="Task completed successfully")
-                self.log.info("Ended Telomere run %s as completed", self._run_id)
+                hook.end_run(lifecycle_name, key, message="Task completed successfully")
+                self.log.info("Ended Telomere run %s as completed", key)
             else:
                 message = f"Task failed: {str(error)}" if error else "Task failed"
                 # Truncate message to reasonable length
                 if len(message) > 1000:
                     message = message[:997] + "..."
-                hook.fail_run(self._run_id, message=message)
-                self.log.info("Ended Telomere run %s as failed", self._run_id)
+                hook.fail_run(lifecycle_name, key, message=message)
+                self.log.info("Ended Telomere run %s as failed", key)
 
         except Exception as e:
             self.log.error("Failed to end Telomere run: %s", e)
@@ -224,12 +226,13 @@ class TelomereLifecycleOperator(BaseOperator):
         with it the failure is reported immediately. Best-effort: a SIGKILL
         (no Python teardown) still falls back to the run timeout.
         """
-        if not self._run_id:
+        if not self._telomere_run:
             return
+        lifecycle_name, key = self._telomere_run
         try:
             hook = TelomereHook(self.telomere_conn_id)
-            hook.fail_run(self._run_id, message="Task was externally stopped (killed)")
-            self.log.info("Marked Telomere run %s as failed after task kill", self._run_id)
+            hook.fail_run(lifecycle_name, key, message="Task was externally stopped (killed)")
+            self.log.info("Marked Telomere run %s as failed after task kill", key)
         except Exception as e:
             self.log.error("Failed to mark Telomere run as failed on kill: %s", e)
 

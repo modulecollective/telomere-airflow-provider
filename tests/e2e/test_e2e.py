@@ -1,12 +1,15 @@
 """
 Tier 3: real Airflow scheduler, provider listener, and Telomere API.
 
-Pure HTTP: these tests import neither Airflow nor the provider. Telomere runs
-are matched by the Airflow run ID tag the listener writes at run start.
+Pure HTTP: these tests import neither Airflow nor the provider. A DAG run's
+Telomere run is found by key: lifecycle ``<dag_id>.dag``, key the Airflow run
+id. Run ids the REST API generates (``manual__<timestamp>``) satisfy
+Telomere's key rule, so the provider uses them unchanged.
 """
 
 import os
 import time
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -51,10 +54,38 @@ class AirflowClient:
         raise TimeoutError(f"DAG {dag_id} never appeared in the API")
 
     def unpause(self, dag_id):
+        self.set_paused(dag_id, False)
+
+    def set_paused(self, dag_id, paused):
         resp = self.session.patch(
-            self._url(f"/dags/{dag_id}"), json={"is_paused": False}, timeout=30
+            self._url(f"/dags/{dag_id}"), json={"is_paused": paused}, timeout=30
         )
         resp.raise_for_status()
+
+    def clear(self, dag_id, run_id):
+        resp = self.session.post(
+            self._url(f"/dags/{dag_id}/dagRuns/{run_id}/clear"),
+            json={"dry_run": False},
+            timeout=30,
+        )
+        resp.raise_for_status()
+
+    def active_dagruns(self, dag_id):
+        resp = self.session.get(
+            self._url(f"/dags/{dag_id}/dagRuns"),
+            params=[("state", "queued"), ("state", "running")],
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return resp.json()["dag_runs"]
+
+    def wait_for_no_active_dagruns(self, dag_id, timeout=300):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.active_dagruns(dag_id):
+                return
+            time.sleep(3)
+        raise TimeoutError(f"{dag_id} still has queued or running dag runs")
 
     def trigger(self, dag_id):
         resp = self.session.post(
@@ -85,24 +116,48 @@ class TelomereClient:
         resp.raise_for_status()
         return resp.json()
 
-    def find_dag_run(self, dag_id, airflow_run_id, timeout=120):
+    def _keyed(self, lifecycle, key):
+        return (
+            f"{TELOMERE_BASE_URL}/api/lifecycles/{quote(lifecycle, safe='')}"
+            f"/runs/{quote(key, safe='')}"
+        )
+
+    def get_by_key(self, lifecycle, key):
+        """The key's most recent run, or None."""
+        resp = self.session.get(self._keyed(lifecycle, key), timeout=30)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()
+
+    def end_by_key(self, lifecycle, key, message):
+        resp = self.session.post(
+            f"{self._keyed(lifecycle, key)}/end", json={"message": message}, timeout=30
+        )
+        if resp.status_code not in (200, 409):
+            resp.raise_for_status()
+
+    def runs_on_key(self, lifecycle, key):
+        resp = self.session.get(
+            f"{TELOMERE_BASE_URL}/api/runs",
+            params={"lifecycleIdOrName": lifecycle, "pageSize": 100},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return [run for run in resp.json()["items"] if run.get("key") == key]
+
+    def wait_for_key(self, lifecycle, key, *, not_id=None, timeout=120):
+        """Wait until the key's most recent run exists and is not ``not_id``."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            resp = self.session.get(
-                f"{TELOMERE_BASE_URL}/api/runs",
-                params={"lifecycleIdOrName": f"{dag_id}.dag", "pageSize": 100},
-                timeout=30,
-            )
-            resp.raise_for_status()
-            matches = [
-                run
-                for run in resp.json()["items"]
-                if run.get("tags", {}).get("run_id") == airflow_run_id
-            ]
-            if matches:
-                return max(matches, key=lambda run: run["startedAt"])
+            run = self.get_by_key(lifecycle, key)
+            if run is not None and run["id"] != not_id:
+                return run
             time.sleep(3)
-        raise TimeoutError(f"Telomere run for {dag_id}/{airflow_run_id} never appeared")
+        raise TimeoutError(f"no new Telomere run on {lifecycle} / {key}")
+
+    def find_dag_run(self, dag_id, airflow_run_id, timeout=120):
+        return self.wait_for_key(f"{dag_id}.dag", airflow_run_id, timeout=timeout)
 
     def wait_for_run_state(self, run_id, states, timeout=120):
         deadline = time.monotonic() + timeout
@@ -170,3 +225,48 @@ def test_concurrent_runs_resolve_their_own_runs(airflow, telomere):
     assert telomere_first != telomere_second
     assert telomere.wait_for_run_state(telomere_first, COMPLETED_STATES, timeout=60)
     assert telomere.wait_for_run_state(telomere_second, COMPLETED_STATES, timeout=60)
+
+
+def test_cleared_dagrun_reruns_on_the_same_key(airflow, telomere):
+    airflow_run_id = airflow.trigger("e2e_success")
+    assert airflow.wait_for_dagrun("e2e_success", airflow_run_id) == "success"
+    first = telomere.find_dag_run("e2e_success", airflow_run_id)
+    assert first["name"] == airflow_run_id
+    assert telomere.wait_for_run_state(first["id"], COMPLETED_STATES, timeout=60)
+
+    airflow.clear("e2e_success", airflow_run_id)
+    second = telomere.wait_for_key("e2e_success.dag", airflow_run_id, not_id=first["id"])
+    assert airflow.wait_for_dagrun("e2e_success", airflow_run_id) == "success"
+    assert telomere.wait_for_run_state(second["id"], COMPLETED_STATES, timeout=60)
+
+    # The earlier attempt stays as recorded; the lifecycle holds both.
+    assert _run_state(telomere.get_run(first["id"])) == "completed"
+    runs = telomere.runs_on_key("e2e_success.dag", airflow_run_id)
+    assert sorted(run["id"] for run in runs) == sorted([first["id"], second["id"]])
+    assert {_run_state(run) for run in runs} == {"completed"}
+
+
+def test_schedule_monitor_moves_along_one_key(airflow, telomere):
+    lifecycle, key = "e2e_scheduled.schedule", "schedule"
+    before = telomere.get_by_key(lifecycle, key)
+    airflow.wait_for_dag("e2e_scheduled")
+    airflow.unpause("e2e_scheduled")
+    try:
+        first = telomere.wait_for_key(lifecycle, key, not_id=before and before["id"], timeout=240)
+        assert _run_state(first) == "running"
+        assert first["tags"]["type"] == "schedule"
+        assert first["name"].startswith("after ")
+
+        second = telomere.wait_for_key(lifecycle, key, not_id=first["id"], timeout=240)
+        assert _run_state(second) == "running"
+        assert second["tags"]["type"] == "schedule"
+        assert _run_state(telomere.get_run(first["id"])) == "completed"
+    finally:
+        # Stop the schedule and close its slot, so the teardown raises no
+        # timeout alert. Wait out a dag run already queued, or its start
+        # would reopen the slot after the end.
+        airflow.set_paused("e2e_scheduled", True)
+        try:
+            airflow.wait_for_no_active_dagruns("e2e_scheduled")
+        finally:
+            telomere.end_by_key(lifecycle, key, "e2e teardown")

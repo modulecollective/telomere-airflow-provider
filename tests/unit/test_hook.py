@@ -70,18 +70,14 @@ class TestRequest:
         assert hook._request("GET", "/api/runs/r1") == {"id": "r1"}
 
     def test_204_returns_empty_dict(self, hook, requests_mock):
-        requests_mock.post(f"{BASE}/api/runs/r1/end", status_code=204)
-        assert hook._request("POST", "/api/runs/r1/end") == {}
+        requests_mock.post(f"{BASE}/api/lifecycles/foo/runs/k/end", status_code=204)
+        assert hook._request("POST", "/api/lifecycles/foo/runs/k/end") == {}
 
     def test_404_raises_by_default(self, hook, requests_mock):
         requests_mock.get(f"{BASE}/api/runs/nope", status_code=404)
         with pytest.raises(TelomereApiError) as exc_info:
             hook._request("GET", "/api/runs/nope")
         assert exc_info.value.status_code == 404
-
-    def test_404_returns_none_with_ok_404(self, hook, requests_mock):
-        requests_mock.get(f"{BASE}/api/runs/nope", status_code=404)
-        assert hook._request("GET", "/api/runs/nope", ok_404=True) is None
 
     def test_api_error_message_extracted(self, hook, requests_mock):
         requests_mock.get(f"{BASE}/api/runs/r1", status_code=400, json={"error": "bad input"})
@@ -106,46 +102,14 @@ class TestRequest:
             hook._request("GET", "/api/runs/r1")
 
 
-class TestEnsureLifecycle:
-    def test_returns_existing_without_create(self, hook, requests_mock):
-        get = requests_mock.get(f"{BASE}/api/lifecycles/foo", json={"name": "foo"})
-        post = requests_mock.post(f"{BASE}/api/lifecycles", json={"name": "foo"})
-        assert hook.ensure_lifecycle("foo") == {"name": "foo"}
-        assert get.called
-        assert not post.called
-
-    def test_creates_when_missing(self, hook, requests_mock):
-        requests_mock.get(f"{BASE}/api/lifecycles/foo", status_code=404)
-        post = requests_mock.post(f"{BASE}/api/lifecycles", json={"name": "foo"})
-        result = hook.ensure_lifecycle(
-            "foo", default_timeout_seconds=60, description="d", default_tags={"a": "b"}
-        )
-        assert result == {"name": "foo"}
-        assert post.last_request.json() == {
-            "name": "foo",
-            "defaultTimeoutSeconds": 60,
-            "description": "d",
-            "defaultTags": {"a": "b"},
-        }
-
-    def test_conflict_on_create_fetches_existing(self, hook, requests_mock):
-        # Concurrent creation: GET 404s, POST 409s, second GET wins.
-        requests_mock.get(
-            f"{BASE}/api/lifecycles/foo",
-            [{"status_code": 404}, {"json": {"name": "foo", "id": "L1"}}],
-        )
-        requests_mock.post(f"{BASE}/api/lifecycles", status_code=409, json={"error": "conflict"})
-        assert hook.ensure_lifecycle("foo") == {"name": "foo", "id": "L1"}
-
-    def test_other_create_error_raises(self, hook, requests_mock):
-        requests_mock.get(f"{BASE}/api/lifecycles/foo", status_code=404)
-        requests_mock.post(f"{BASE}/api/lifecycles", status_code=500)
-        with pytest.raises(TelomereApiError):
-            hook.ensure_lifecycle("foo")
+# A generated Airflow run id: ":" and "+" must reach the server percent-encoded.
+RUN_KEY = "scheduled__2026-12-15T00:00:00+00:00"
+ENCODED_KEY = "scheduled__2026-12-15T00%3A00%3A00%2B00%3A00"
+KEYED = f"{BASE}/api/lifecycles/foo.dag/runs/{ENCODED_KEY}"
 
 
-class TestRuns:
-    def test_start_run(self, hook, requests_mock):
+class TestStartRun:
+    def test_body_without_new_fields(self, hook, requests_mock):
         post = requests_mock.post(f"{BASE}/api/lifecycles/foo/runs", json={"id": "r1"})
         run = hook.start_run("foo", timeout_seconds=120, tags={"k": "v"}, url="http://x")
         assert run == {"id": "r1"}
@@ -155,33 +119,69 @@ class TestRuns:
             "url": "http://x",
         }
 
+    def test_body_with_key_name_and_on_replace(self, hook, requests_mock):
+        post = requests_mock.post(
+            f"{BASE}/api/lifecycles/foo.dag/runs", json={"id": "r1", "key": RUN_KEY}
+        )
+        hook.start_run(
+            "foo.dag",
+            timeout_seconds=60,
+            key=RUN_KEY,
+            name=RUN_KEY,
+            on_replace="timeout",
+        )
+        assert post.last_request.json() == {
+            "key": RUN_KEY,
+            "name": RUN_KEY,
+            "timeoutSeconds": 60,
+            "onReplace": "timeout",
+        }
+
+    def test_lifecycle_name_is_percent_encoded(self, hook, requests_mock):
+        post = requests_mock.post(f"{BASE}/api/lifecycles/a%2Fb/runs", json={"id": "r1"})
+        hook.start_run("a/b", timeout_seconds=60)
+        assert post.called
+
+
+class TestResolveRun:
     @pytest.mark.parametrize("action", ["end", "fail"])
-    def test_resolve_run(self, hook, requests_mock, action):
-        post = requests_mock.post(f"{BASE}/api/runs/r1/{action}", json={"id": "r1"})
+    def test_keyed_path_and_message(self, hook, requests_mock, action):
+        post = requests_mock.post(f"{KEYED}/{action}", json={"key": RUN_KEY})
         method = hook.end_run if action == "end" else hook.fail_run
-        assert method("r1", message="msg") == {"id": "r1"}
+        assert method("foo.dag", RUN_KEY, message="msg") == {"key": RUN_KEY}
+        # requests-mock matches case-insensitively; check the exact bytes sent.
+        assert post.last_request.path_url.endswith(f"/runs/{ENCODED_KEY}/{action}")
         assert post.last_request.json() == {"message": "msg"}
 
     @pytest.mark.parametrize("action", ["end", "fail"])
-    def test_resolve_run_already_ended_409_is_success(self, hook, requests_mock, action):
-        # The server enforces the running-only contract: end/fail on a
-        # non-running run returns 409. A retried finalize must treat that as
-        # success rather than raising.
+    def test_409_is_success(self, hook, requests_mock, action):
+        # 409: the key's run is already completed or failed. A retried
+        # finalize treats that as success rather than raising.
         requests_mock.post(
-            f"{BASE}/api/runs/r1/{action}",
+            f"{KEYED}/{action}",
             status_code=409,
             json={"error": 'Only runs in "running" status can be ended'},
         )
         method = hook.end_run if action == "end" else hook.fail_run
-        assert method("r1") == {}
+        assert method("foo.dag", RUN_KEY) == {}
 
     @pytest.mark.parametrize("action", ["end", "fail"])
-    def test_resolve_run_other_error_raises(self, hook, requests_mock, action):
-        requests_mock.post(f"{BASE}/api/runs/r1/{action}", status_code=500)
+    def test_404_raises_with_status(self, hook, requests_mock, action):
+        requests_mock.post(f"{KEYED}/{action}", status_code=404, json={"error": "No run"})
+        method = hook.end_run if action == "end" else hook.fail_run
+        with pytest.raises(TelomereApiError) as exc_info:
+            method("foo.dag", RUN_KEY)
+        assert exc_info.value.status_code == 404
+
+    @pytest.mark.parametrize("action", ["end", "fail"])
+    def test_other_error_raises(self, hook, requests_mock, action):
+        requests_mock.post(f"{KEYED}/{action}", status_code=500)
         method = hook.end_run if action == "end" else hook.fail_run
         with pytest.raises(TelomereApiError):
-            method("r1")
+            method("foo.dag", RUN_KEY)
 
+
+class TestReads:
     def test_get_run(self, hook, requests_mock):
         requests_mock.get(f"{BASE}/api/runs/r1", json={"id": "r1", "status": "running"})
         assert hook.get_run("r1")["status"] == "running"
@@ -204,28 +204,10 @@ class TestRuns:
         }
         assert get.request_history[1].qs["page"] == ["2"]
 
-    def test_respawn(self, hook, requests_mock):
-        post = requests_mock.post(f"{BASE}/api/lifecycles/foo/respawn", json={"id": "r2"})
-        hook.respawn("foo", timeout_seconds=60, tags={"t": "1"}, previous_run_resolution="fail")
-        assert post.last_request.json() == {
-            "previousRunResolution": "fail",
-            "timeoutSeconds": 60,
-            "tags": {"t": "1"},
-        }
 
-
-class TestUnspawn:
-    def test_missing_lifecycle_is_noop(self, hook, requests_mock):
-        requests_mock.get(f"{BASE}/api/lifecycles/foo", status_code=404)
-        post = requests_mock.post(f"{BASE}/api/lifecycles/foo/unspawn", json={})
-        assert hook.unspawn("foo") == {"endedRuns": []}
-        assert not post.called
-
-    def test_unspawn_existing(self, hook, requests_mock):
-        requests_mock.get(f"{BASE}/api/lifecycles/foo", json={"name": "foo"})
-        post = requests_mock.post(f"{BASE}/api/lifecycles/foo/unspawn", json={"endedRuns": [1]})
-        assert hook.unspawn("foo", resolution="fail") == {"endedRuns": [1]}
-        assert post.last_request.json() == {"resolution": "fail"}
+@pytest.mark.parametrize("method", ["respawn", "unspawn", "ensure_lifecycle"])
+def test_methods_for_removed_routes_are_gone(method):
+    assert not hasattr(TelomereHook, method)
 
 
 class TestConnection:

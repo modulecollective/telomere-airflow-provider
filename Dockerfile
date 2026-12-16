@@ -1,4 +1,4 @@
-FROM apache/airflow:3.3.0
+FROM apache/airflow:3.4.1
 
 # Copy the package source as airflow user
 COPY --chown=airflow:root . /opt/telomere-provider/

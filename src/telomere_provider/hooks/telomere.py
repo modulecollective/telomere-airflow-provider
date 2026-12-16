@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import quote
 
 import requests
 from airflow.exceptions import AirflowException
@@ -86,8 +87,8 @@ class TelomereHook(BaseHook):
         # Set up retries. POST is deliberately not retried at this layer: a POST
         # that reached the server but returned 5xx could otherwise be replayed
         # and double-start runs. Callers handle idempotency instead (retried
-        # end/fail is safe: the server returns 409 for non-running runs, which
-        # the hook treats as success).
+        # end/fail is safe: the server returns 409 once the key's run is
+        # resolved, which the hook treats as success).
         retry_strategy = Retry(
             total=extra_config.get("max_retries", 3),
             backoff_factor=extra_config.get("backoff_factor", 0.3),
@@ -107,8 +108,7 @@ class TelomereHook(BaseHook):
         endpoint: str,
         data: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
-        ok_404: bool = False,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         """
         Make a request to the Telomere API.
 
@@ -116,9 +116,7 @@ class TelomereHook(BaseHook):
         :param endpoint: API endpoint (starting with /)
         :param data: JSON body
         :param params: Query parameters
-        :param ok_404: If True, return None on 404 instead of raising
-        :return: Parsed JSON response ({} for 204 No Content), or None on 404
-            when ``ok_404`` is set
+        :return: Parsed JSON response ({} for 204 No Content)
         """
         url = f"{self.BASE_URL}{endpoint}"
 
@@ -130,8 +128,6 @@ class TelomereHook(BaseHook):
                 params=params,
                 timeout=self.timeout,
             )
-            if ok_404 and response.status_code == 404:
-                return None
             response.raise_for_status()
 
             # Return empty dict for 204 No Content
@@ -154,129 +150,107 @@ class TelomereHook(BaseHook):
                 pass
             raise TelomereApiError(error_msg, status_code=status_code)
 
-    def ensure_lifecycle(
-        self,
-        name: str,
-        default_timeout_seconds: int = 3600,
-        description: str | None = None,
-        default_tags: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        """
-        Create or get existing lifecycle.
-
-        :param name: Name of the lifecycle
-        :param default_timeout_seconds: Default timeout for runs
-        :param description: Optional description
-        :param default_tags: Optional default tags
-        :return: Lifecycle details
-        """
-        existing = self._request("GET", f"/api/lifecycles/{name}", ok_404=True)
-        if existing is not None:
-            self.log.info("Found existing lifecycle: %s", name)
-            return existing
-
-        self.log.info("Lifecycle '%s' not found, creating new lifecycle", name)
-        data: dict[str, Any] = {
-            "name": name,
-            "defaultTimeoutSeconds": default_timeout_seconds,
-        }
-        if description:
-            data["description"] = description
-        if default_tags:
-            data["defaultTags"] = default_tags
-
-        try:
-            result = self._request("POST", "/api/lifecycles", data=data)
-            assert result is not None
-            return result
-        except TelomereApiError as e:
-            if e.status_code == 409:
-                # Lifecycle was created concurrently; fetch it
-                self.log.info(
-                    "Lifecycle '%s' was created by another process, fetching existing lifecycle",
-                    name,
-                )
-                created = self._request("GET", f"/api/lifecycles/{name}")
-                assert created is not None
-                return created
-            raise
-
     def start_run(
         self,
         lifecycle_name: str,
         timeout_seconds: int | None = None,
         tags: dict[str, str] | None = None,
         url: str | None = None,
+        *,
+        key: str | None = None,
+        name: str | None = None,
+        on_replace: str | None = None,
     ) -> dict[str, Any]:
         """
-        Start a new run for a lifecycle.
+        Start a run on a lifecycle.
+
+        A start that carries ``timeout_seconds`` creates the lifecycle if it
+        does not exist yet; without it, an unknown lifecycle is a 404.
 
         :param lifecycle_name: Name of the lifecycle
-        :param timeout_seconds: Override timeout for this run
+        :param timeout_seconds: Timeout for this run
         :param tags: Tags for this run
         :param url: Optional URL for this run
-        :return: Run details
+        :param key: Caller-chosen run key; the server uses the run id when unset
+        :param name: Display name for the run
+        :param on_replace: How to resolve a run still running on ``key``
+            (``complete``, ``fail`` or ``timeout``; the server default is
+            ``complete``)
+        :return: Run details, including ``key``
         """
         data: dict[str, Any] = {}
+        if key is not None:
+            data["key"] = key
+        if name is not None:
+            data["name"] = name
         if timeout_seconds is not None:
             data["timeoutSeconds"] = timeout_seconds
+        if on_replace is not None:
+            data["onReplace"] = on_replace
         if tags:
             data["tags"] = tags
         if url:
             data["url"] = url
 
-        result = self._request("POST", f"/api/lifecycles/{lifecycle_name}/runs", data=data)
-        assert result is not None
-        return result
+        return self._request("POST", f"{self._lifecycle_path(lifecycle_name)}/runs", data=data)
 
-    def end_run(self, run_id: str, message: str | None = None) -> dict[str, Any]:
+    def end_run(self, lifecycle_name: str, key: str, message: str | None = None) -> dict[str, Any]:
         """
-        Mark run as completed.
+        Mark the key's running run as completed.
 
-        The server rejects end/fail on non-running runs with 409: only runs
-        in "running" status can be ended. That 409 is treated as success so
-        retried finalize calls stay idempotent — the first resolution wins.
+        The server answers 409 when the key's most recent run is already
+        completed or failed. That 409 is treated as success so retried
+        finalize calls stay idempotent: the first resolution wins. A 404 (no
+        run on the key) raises ``TelomereApiError`` with ``status_code`` 404.
 
-        :param run_id: ID of the run
+        :param lifecycle_name: Name of the lifecycle
+        :param key: Run key
         :param message: Optional completion message
         :return: Updated run details ({} on a tolerated 409)
         """
-        return self._resolve_run(run_id, "end", message)
+        return self._resolve_run(lifecycle_name, key, "end", message)
 
-    def fail_run(self, run_id: str, message: str | None = None) -> dict[str, Any]:
+    def fail_run(self, lifecycle_name: str, key: str, message: str | None = None) -> dict[str, Any]:
         """
-        Mark run as failed.
+        Mark the key's running run as failed.
 
-        The server rejects end/fail on non-running runs with 409: only runs
-        in "running" status can be failed. That 409 is treated as success so
-        retried finalize calls stay idempotent — the first resolution wins.
+        The server answers 409 when the key's most recent run is not running.
+        That 409 is treated as success so retried finalize calls stay
+        idempotent: the first resolution wins. A 404 (no run on the key)
+        raises ``TelomereApiError`` with ``status_code`` 404.
 
-        :param run_id: ID of the run
+        :param lifecycle_name: Name of the lifecycle
+        :param key: Run key
         :param message: Optional failure message
         :return: Updated run details ({} on a tolerated 409)
         """
-        return self._resolve_run(run_id, "fail", message)
+        return self._resolve_run(lifecycle_name, key, "fail", message)
 
-    def _resolve_run(self, run_id: str, action: str, message: str | None) -> dict[str, Any]:
-        """POST /api/runs/{id}/{action}; a 409 is tolerated as success.
+    @staticmethod
+    def _lifecycle_path(lifecycle_name: str, key: str | None = None) -> str:
+        """Build ``/api/lifecycles/<name>[/runs/<key>]`` with each segment percent-encoded."""
+        path = f"/api/lifecycles/{quote(lifecycle_name, safe='')}"
+        if key is not None:
+            path += f"/runs/{quote(key, safe='')}"
+        return path
 
-        The server enforces the running-only contract: end/fail on a
-        non-running run returns 409. The 409 branch below is that contract
-        path — a run already resolved (ended, failed, or timed out) stays as
-        first resolved, and the retried finalize call is treated as success.
-        """
+    def _resolve_run(
+        self, lifecycle_name: str, key: str, action: str, message: str | None
+    ) -> dict[str, Any]:
+        """POST /api/lifecycles/{name}/runs/{key}/{action}; a 409 is tolerated as success."""
         data = {}
         if message:
             data["message"] = message
         try:
-            result = self._request("POST", f"/api/runs/{run_id}/{action}", data=data)
-            assert result is not None
-            return result
+            return self._request(
+                "POST", f"{self._lifecycle_path(lifecycle_name, key)}/{action}", data=data
+            )
         except TelomereApiError as e:
             if e.status_code == 409:
                 self.log.info(
-                    "Run %s not running (already resolved); treating %s as success",
-                    run_id,
+                    "Run %s/%s not running (already resolved); treating %s as success",
+                    lifecycle_name,
+                    key,
                     action,
                 )
                 return {}
@@ -289,9 +263,7 @@ class TelomereHook(BaseHook):
         :param run_id: ID of the run
         :return: Run details
         """
-        result = self._request("GET", f"/api/runs/{run_id}")
-        assert result is not None
-        return result
+        return self._request("GET", f"/api/runs/{run_id}")
 
     def list_runs(
         self,
@@ -313,64 +285,12 @@ class TelomereHook(BaseHook):
                 params["status"] = status
 
             result = self._request("GET", "/api/runs", params=params)
-            assert result is not None
             items = result["items"]
             runs.extend(items)
 
             if len(runs) >= result["total"]:
                 return runs
             page += 1
-
-    def respawn(
-        self,
-        lifecycle_name: str,
-        timeout_seconds: int | None = None,
-        tags: dict[str, str] | None = None,
-        url: str | None = None,
-        previous_run_resolution: str = "complete",
-    ) -> dict[str, Any]:
-        """
-        Atomically complete any running runs and start a new run.
-
-        :param lifecycle_name: Name of the lifecycle
-        :param timeout_seconds: Override timeout for new run
-        :param tags: Tags for new run
-        :param url: Optional URL for new run
-        :param previous_run_resolution: How to resolve previous runs (complete/fail/timeout)
-        :return: Response containing previous and new run details
-        """
-        data: dict[str, Any] = {"previousRunResolution": previous_run_resolution}
-        if timeout_seconds is not None:
-            data["timeoutSeconds"] = timeout_seconds
-        if tags:
-            data["tags"] = tags
-        if url:
-            data["url"] = url
-
-        result = self._request("POST", f"/api/lifecycles/{lifecycle_name}/respawn", data=data)
-        assert result is not None
-        return result
-
-    def unspawn(self, lifecycle_name: str, resolution: str = "complete") -> dict[str, Any]:
-        """
-        Complete all running runs without starting a new one.
-
-        :param lifecycle_name: Name of the lifecycle
-        :param resolution: How to resolve running runs (complete/fail/timeout)
-        :return: Details of ended runs
-        """
-        existing = self._request("GET", f"/api/lifecycles/{lifecycle_name}", ok_404=True)
-        if existing is None:
-            self.log.info("Lifecycle '%s' not found, skipping unspawn", lifecycle_name)
-            return {"endedRuns": []}
-
-        result = self._request(
-            "POST",
-            f"/api/lifecycles/{lifecycle_name}/unspawn",
-            data={"resolution": resolution},
-        )
-        assert result is not None
-        return result
 
     def test_connection(self) -> tuple[bool, str]:
         """Test Telomere connection."""

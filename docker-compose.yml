@@ -31,13 +31,15 @@ x-airflow-common:
 
 services:
   postgres:
-    image: postgres:16
+    image: postgres:18
     environment:
       POSTGRES_USER: airflow
       POSTGRES_PASSWORD: airflow
       POSTGRES_DB: airflow
     volumes:
-      - postgres-db-volume:/var/lib/postgresql/data
+      # postgres 18 keeps its data under /var/lib/postgresql/18; mount the
+      # parent, as the image expects.
+      - postgres-db-volume:/var/lib/postgresql
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "airflow"]
       interval: 10s

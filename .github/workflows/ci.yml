@@ -9,10 +9,10 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install dev environment (locked)
         run: uv sync --frozen
@@ -30,28 +30,32 @@ jobs:
           # with Airflow's official constraint file: unconstrained resolution
           # pairs airflow 3.0 with providers/fastapi versions it never
           # supported, and dag.test() breaks.
-          - python: "3.10"
+          - python: "3.11"
             airflow: "3.0.6"
-            constraints: "https://raw.githubusercontent.com/apache/airflow/constraints-3.0.6/constraints-3.10.txt"
-          - python: "3.13"
-            airflow: "3.3.*"
+            constraints: "https://raw.githubusercontent.com/apache/airflow/constraints-3.0.6/constraints-3.11.txt"
+          - python: "3.14"
+            airflow: "3.4.*"
             constraints: ""
     name: "tests (py${{ matrix.python }} / airflow ${{ matrix.airflow }})"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python }}
 
       - name: Install provider + pinned Airflow
         run: |
-          # --clear: setup-uv with a python-version input already made and
-          # activated a .venv here, and current uv refuses to overwrite one.
-          uv venv --clear
+          # setup-uv's python-version input only selects the interpreter
+          # (UV_PYTHON); since setup-uv 6 it makes no venv. uv pip and
+          # `uv run --no-sync` below both use this .venv.
+          uv venv
           if [ -n "${{ matrix.constraints }}" ]; then
-            curl -sL -o /tmp/constraints.txt "${{ matrix.constraints }}"
+            # The constraint file also pins the lint and test tools of its
+            # day (pytest 8, ruff 0.12), below the dev group's floors. Drop
+            # those two pins; Airflow's runtime dependencies stay constrained.
+            curl -sSfL "${{ matrix.constraints }}" | grep -v -E '^(pytest|ruff)==' > /tmp/constraints.txt
             uv pip install -e . --group dev "apache-airflow==${{ matrix.airflow }}" -c /tmp/constraints.txt
           else
             uv pip install -e . --group dev "apache-airflow==${{ matrix.airflow }}"
@@ -86,16 +90,14 @@ jobs:
     env:
       TELOMERE_API_KEY: ${{ secrets.TELOMERE_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install e2e test deps
         run: |
-          # --clear for the same idiom as the test job; harmless today (no
-          # python-version input, so setup-uv makes no venv here).
-          uv venv --clear
+          uv venv
           uv pip install pytest requests
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 

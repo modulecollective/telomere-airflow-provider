@@ -83,6 +83,7 @@ enable_telomere_tracking(dag)
 #    - The run is reported completed or failed the moment it finishes,
 #      mirroring Airflow's own final state — including mid-graph failures
 # 2. Create "simple_dag_tracking.schedule" lifecycle
-#    - Uses respawn pattern to monitor schedule compliance
+#    - Each run's start moves its single "schedule" run along, completing
+#      the previous one, to monitor schedule compliance
 #    - Alerts if the next run doesn't start on time (+5 min grace)
 # 3. Send alerts via webhooks, email, or integrations you configure in Telomere
