@@ -10,8 +10,6 @@ cd "$(dirname "$0")/../.."
 
 : "${TELOMERE_API_KEY:?TELOMERE_API_KEY must be set (the e2e tier talks to the real Telomere API)}"
 
-docker compose up -d --build --wait
-
 cleanup() {
   status=$?
   if [ "$status" -ne 0 ]; then
@@ -19,6 +17,10 @@ cleanup() {
   fi
   docker compose down -v
 }
+# Before `up`: a stack that never gets healthy must still dump its logs and
+# come down.
 trap cleanup EXIT
+
+docker compose up -d --build --wait
 
 pytest -m e2e tests/e2e -v "$@"
