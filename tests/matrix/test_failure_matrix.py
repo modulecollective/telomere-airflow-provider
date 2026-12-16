@@ -18,9 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from airflow import settings
 from airflow.models.dagrun import DagRun
+from airflow.utils.sqlalchemy import prohibit_commit
 from airflow.utils.state import DagRunState, TaskInstanceState
+from sqlalchemy import select
 
+from telomere_provider.plugins import listener
 from telomere_provider.utils.keys import run_key
 
 _DAGS_PATH = Path(__file__).parent / "dags" / "matrix_dags.py"
@@ -178,3 +182,29 @@ class TestKeyedSlots:
         assert run["name"] == dr.run_id
         assert run["tags"]["run_id"] == dr.run_id
         assert run["timeoutSeconds"] == 3600  # no dagrun_timeout, no data interval
+
+
+class TestSchedulerTransaction:
+    def test_row14_running_event_never_commits_the_schedulers_session(self, telomere):
+        # The scheduler fires on_dag_run_running from _start_queued_dagruns,
+        # inside its own transaction on the scoped session and under a guard
+        # that raises on any commit ("UNEXPECTED COMMIT - THIS WILL BREAK HA
+        # LOCKS!"). A listener that commits that session crashes the
+        # scheduler loop. Reproduce the guard around a bound DagRun.
+        dr = run_dag(dags.dag_scheduled)
+        session = settings.Session()
+        try:
+            dag_run = session.scalar(
+                select(DagRun).where(
+                    DagRun.dag_id == "matrix_scheduled", DagRun.run_id == dr.run_id
+                )
+            )
+            dag_run.dag = dags.dag_scheduled
+            with prohibit_commit(session):
+                listener.on_dag_run_running(dag_run, "started")
+        finally:
+            session.rollback()
+
+        (_, schedule) = telomere.runs_on("matrix_scheduled.schedule", "schedule")
+        assert schedule["status"] == "running"
+        assert schedule["tags"]["type"] == "schedule"

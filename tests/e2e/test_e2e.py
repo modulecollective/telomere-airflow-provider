@@ -266,5 +266,7 @@ def test_schedule_monitor_moves_along_one_key(airflow, telomere):
         # timeout alert. Wait out a dag run already queued, or its start
         # would reopen the slot after the end.
         airflow.set_paused("e2e_scheduled", True)
-        airflow.wait_for_no_active_dagruns("e2e_scheduled")
-        telomere.end_by_key(lifecycle, key, "e2e teardown")
+        try:
+            airflow.wait_for_no_active_dagruns("e2e_scheduled")
+        finally:
+            telomere.end_by_key(lifecycle, key, "e2e teardown")

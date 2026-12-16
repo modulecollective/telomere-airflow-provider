@@ -16,9 +16,10 @@ from typing import Any
 from airflow.exceptions import AirflowException
 from airflow.listeners import hookimpl
 from airflow.models.dag import DagModel, DagTag
-from airflow.utils.session import NEW_SESSION, provide_session
+from airflow.utils.session import create_session
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
+from sqlalchemy.orm.exc import UnmappedInstanceError
 
 from telomere_provider.hooks.telomere import TelomereApiError, TelomereHook
 from telomere_provider.utils.dag_tracker import TELOMERE_DAG_TAG
@@ -34,18 +35,34 @@ SCHEDULE_KEY = "schedule"
 log = logging.getLogger(__name__)
 
 
-@provide_session
-def _dag_model_metadata(
-    dag_id: str,
-    *,
-    session: Session = NEW_SESSION,
-) -> tuple[set[str], datetime | None]:
-    """Read the metadata needed when no serialized DAG is attached."""
+def _read_dag_model(session: Session, dag_id: str) -> tuple[set[str], datetime | None]:
     tags = set(session.scalars(select(DagTag.name).where(DagTag.dag_id == dag_id)).all())
     next_run = session.scalar(
         select(DagModel.next_dagrun_create_after).where(DagModel.dag_id == dag_id)
     )
     return tags, next_run
+
+
+def _dag_model_metadata(dag_run: Any) -> tuple[set[str], datetime | None]:
+    """
+    Read the DAG's tags and next run time from the metadata DB, never committing.
+
+    Listener events run inside the caller's transaction. The scheduler fires
+    them while holding a guard that raises on any commit of its scoped
+    session, and a commit there crashes the scheduler loop; ``provide_session``
+    and ``create_session()`` would commit exactly that session. So read
+    through the session the DagRun is bound to (which also sees the caller's
+    uncommitted updates), and give a detached DagRun a separate, non-scoped
+    session.
+    """
+    try:
+        session = object_session(dag_run)
+    except UnmappedInstanceError:
+        session = None
+    if session is not None:
+        return _read_dag_model(session, dag_run.dag_id)
+    with create_session(scoped=False) as own_session:
+        return _read_dag_model(own_session, dag_run.dag_id)
 
 
 def _attached_dag(dag_run: Any) -> Any | None:
@@ -62,7 +79,7 @@ def _is_tracked(dag_run: Any) -> bool:
     dag = _attached_dag(dag_run)
     if dag is not None:
         return TELOMERE_DAG_TAG in dag.tags
-    tags, _ = _dag_model_metadata(dag_run.dag_id)
+    tags, _ = _dag_model_metadata(dag_run)
     return TELOMERE_DAG_TAG in tags
 
 
@@ -107,7 +124,7 @@ def _start_schedule(
     url: str | None,
 ) -> None:
     """Start the schedule monitor's run, completing the one the previous DAG run started."""
-    _, next_run = _dag_model_metadata(dag_run.dag_id)
+    _, next_run = _dag_model_metadata(dag_run)
     hook.start_run(
         lifecycle_name=f"{dag_run.dag_id}.schedule",
         timeout_seconds=_schedule_timeout(dag_run, timeout_seconds, next_run),

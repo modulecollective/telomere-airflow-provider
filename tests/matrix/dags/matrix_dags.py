@@ -6,7 +6,7 @@ the configured dags folder (this directory — see tests/conftest.py), so they
 are defined here rather than inline in the tests.
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from airflow.providers.standard.operators.python import (
     BranchPythonOperator,
@@ -131,3 +131,15 @@ with DAG("matrix_mapped_fail", schedule=None) as dag_mapped_fail:
         op_args=[[1], [2], [3]]
     )
 track(dag_mapped_fail)
+
+
+# Row 14: a schedulable DAG. Its running event also starts the schedule slot,
+# which reads the DagModel's next run time.
+with DAG(
+    "matrix_scheduled",
+    schedule=timedelta(hours=1),
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+) as dag_scheduled:
+    PythonOperator(task_id="a", python_callable=ok)
+track(dag_scheduled)

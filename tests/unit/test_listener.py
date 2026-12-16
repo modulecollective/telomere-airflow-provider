@@ -1,5 +1,6 @@
 """Tier 1: listener event handling without an Airflow scheduler."""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import entry_points
 from types import SimpleNamespace
@@ -202,6 +203,23 @@ def test_terminal_event_without_attached_dag_uses_model_tags(monkeypatch):
     monkeypatch.setattr(listener, "_dag_model_metadata", Mock(return_value=({"telomere"}, None)))
 
     assert listener._is_tracked(make_dag_run())
+
+
+def test_dag_model_read_for_detached_dag_run_uses_its_own_unscoped_session(monkeypatch):
+    # A scoped session here could be the caller's own; committing it is what
+    # crashed the scheduler. A detached DagRun gets a session of its own.
+    scopes = []
+
+    @contextmanager
+    def fake_create_session(scoped=True):
+        scopes.append(scoped)
+        yield "own-session"
+
+    monkeypatch.setattr(listener, "create_session", fake_create_session)
+    monkeypatch.setattr(listener, "_read_dag_model", lambda session, dag_id: (session, dag_id))
+
+    assert listener._dag_model_metadata(make_dag_run()) == ("own-session", "example")
+    assert scopes == [False]
 
 
 def test_terminal_event_for_untracked_dag_costs_no_http(monkeypatch):
