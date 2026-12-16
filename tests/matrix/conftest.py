@@ -32,6 +32,9 @@ def airflow_db():
 # Telomere's key rule; the fake rejects a start whose key breaks it, as the
 # server does with 400.
 KEY_RULE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+~=,-]{0,199}")
+# Telomere's lifecycle name rule (validateLifecycleName); the fake refuses to
+# create a lifecycle whose name breaks it, as the server does with 400.
+LIFECYCLE_NAME_RULE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 START = re.compile(rf"{re.escape(BASE)}/api/lifecycles/[^/]+/runs$")
 RESOLVE = re.compile(rf"{re.escape(BASE)}/api/lifecycles/[^/]+/runs/[^/]+/(end|fail)$")
 RESOLVE_PATH = re.compile(r"/api/lifecycles/([^/]+)/runs/([^/]+)/(end|fail)")
@@ -49,7 +52,8 @@ class FakeTelomere:
     The slot rules follow Telomere's documented contract:
 
     - start creates the lifecycle when it carries ``timeoutSeconds`` (404
-      otherwise); without a key, the run's id is its key; a run still running
+      otherwise) and the name meets Telomere's lifecycle name rule (400
+      otherwise, nothing created); without a key, the run's id is its key; a run still running
       on the key is resolved per ``onReplace`` (default ``complete``).
     - end: 200 when the key's most recent run is running or timed out, 409
       when it is completed or failed, 404 when there is none.
@@ -96,6 +100,9 @@ class FakeTelomere:
             if "timeoutSeconds" not in body:
                 context.status_code = 404
                 return {"error": "Pass timeoutSeconds to create it with this run"}
+            if not LIFECYCLE_NAME_RULE.fullmatch(lifecycle):
+                context.status_code = 400
+                return {"error": f"invalid lifecycle name {lifecycle!r}"}
             self.lifecycles.add(lifecycle)
         self._next_run += 1
         run_id = f"tlm-run-{self._next_run}"

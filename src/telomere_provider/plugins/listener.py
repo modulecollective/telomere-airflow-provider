@@ -1,10 +1,12 @@
 """
 Track opted-in DAG runs from Airflow's scheduler-computed state.
 
-Every DAG-run event addresses its Telomere run as lifecycle ``<dag_id>.dag``,
-key ``run_key(run_id)``. Nothing is remembered between events, so a terminal
-event in another process, concurrent runs of one DAG, and a cleared DAG run
-that runs again all find the right run.
+Every DAG-run event addresses its Telomere run as lifecycle
+``dag_lifecycle_name(dag_id, "dag")`` (``<dag_id>.dag`` whenever Telomere
+accepts that name), key ``run_key(run_id)``. The schedule monitor lives on
+``dag_lifecycle_name(dag_id, "schedule")``. Nothing is remembered between
+events, so a terminal event in another process, concurrent runs of one DAG,
+and a cleared DAG run that runs again all find the right run.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from sqlalchemy.orm.exc import UnmappedInstanceError
 
 from telomere_provider.hooks.telomere import TelomereApiError, TelomereHook
 from telomere_provider.utils.dag_tracker import TELOMERE_DAG_TAG
-from telomere_provider.utils.keys import run_key
+from telomere_provider.utils.keys import dag_lifecycle_name, run_key
 from telomere_provider.utils.urls import build_airflow_url
 
 DEFAULT_TIMEOUT_SECONDS = 3600
@@ -126,7 +128,7 @@ def _start_schedule(
     """Start the schedule monitor's run, completing the one the previous DAG run started."""
     _, next_run = _dag_model_metadata(dag_run)
     hook.start_run(
-        lifecycle_name=f"{dag_run.dag_id}.schedule",
+        lifecycle_name=dag_lifecycle_name(dag_run.dag_id, "schedule"),
         timeout_seconds=_schedule_timeout(dag_run, timeout_seconds, next_run),
         tags={**tags, "type": "schedule"},
         url=url,
@@ -142,7 +144,7 @@ def on_dag_run_running(dag_run: Any, msg: str) -> None:
     if TELOMERE_DAG_TAG not in dag.tags:
         return
 
-    lifecycle_name = f"{dag_run.dag_id}.dag"
+    lifecycle_name = dag_lifecycle_name(dag_run.dag_id, "dag")
     timeout_seconds = _run_timeout(dag_run, dag)
     tags = _run_tags(dag_run)
     url = build_airflow_url(dag_run.dag_id, dag_run.run_id)
@@ -170,7 +172,7 @@ def _resolve_terminal_run(dag_run: Any, msg: str, *, succeeded: bool) -> None:
     if not _is_tracked(dag_run):
         return
 
-    lifecycle_name = f"{dag_run.dag_id}.dag"
+    lifecycle_name = dag_lifecycle_name(dag_run.dag_id, "dag")
     key = run_key(dag_run.run_id)
     hook = TelomereHook()
     try:

@@ -4,9 +4,11 @@ Tier 3: real Airflow scheduler, provider listener, and Telomere API.
 Pure HTTP: these tests import neither Airflow nor the provider. A DAG run's
 Telomere run is found by key: lifecycle ``<dag_id>.dag``, key the Airflow run
 id. Run ids the REST API generates (``manual__<timestamp>``) satisfy
-Telomere's key rule, so the provider uses them unchanged.
+Telomere's key rule, so the provider uses them unchanged. A DAG ID too long
+for those names is addressed by the fallback rule, derived here by hand.
 """
 
+import hashlib
 import os
 import time
 from urllib.parse import quote
@@ -137,14 +139,17 @@ class TelomereClient:
         if resp.status_code not in (200, 409):
             resp.raise_for_status()
 
-    def runs_on_key(self, lifecycle, key):
+    def runs_on_lifecycle(self, lifecycle):
         resp = self.session.get(
             f"{TELOMERE_BASE_URL}/api/runs",
             params={"lifecycleIdOrName": lifecycle, "pageSize": 100},
             timeout=30,
         )
         resp.raise_for_status()
-        return [run for run in resp.json()["items"] if run.get("key") == key]
+        return resp.json()["items"]
+
+    def runs_on_key(self, lifecycle, key):
+        return [run for run in self.runs_on_lifecycle(lifecycle) if run.get("key") == key]
 
     def wait_for_key(self, lifecycle, key, *, not_id=None, timeout=120):
         """Wait until the key's most recent run exists and is not ``not_id``."""
@@ -246,11 +251,41 @@ def test_cleared_dagrun_reruns_on_the_same_key(airflow, telomere):
     assert {_run_state(run) for run in runs} == {"completed"}
 
 
-def test_schedule_monitor_moves_along_one_key(airflow, telomere):
-    lifecycle, key = "e2e_scheduled.schedule", "schedule"
+def _fallback(kind, candidate):
+    """Telomere name for a candidate it refuses: <kind>-<hint>-<digest>."""
+    label = candidate if kind == "task" else candidate.removesuffix(f".{kind}")
+    hint = "".join(c if c.isascii() and c.isalnum() else "-" for c in label)
+    while "--" in hint:
+        hint = hint.replace("--", "-")
+    hint = hint[:58].strip("-") or "airflow"
+    return f"{kind}-{hint}-{hashlib.sha256(candidate.encode()).hexdigest()[:32]}"
+
+
+LONG_DAG_ID = "e2e_" + "x" * 93
+SCHEDULED_SCENARIOS = {
+    "literal": ("e2e_scheduled", "e2e_scheduled.dag", "e2e_scheduled.schedule", None),
+    "fallback": (
+        LONG_DAG_ID,
+        _fallback("dag", f"{LONG_DAG_ID}.dag"),
+        _fallback("schedule", f"{LONG_DAG_ID}.schedule"),
+        _fallback("task", f"{LONG_DAG_ID}.work"),
+    ),
+}
+
+
+def test_fallback_names_are_valid_and_dot_free():
+    for name in SCHEDULED_SCENARIOS["fallback"][1:]:
+        assert len(name) <= 100 and "." not in name
+        assert name.split("-", 1)[1].startswith("e2e-" + "x" * 54)
+
+
+@pytest.mark.parametrize("scenario", sorted(SCHEDULED_SCENARIOS))
+def test_schedule_monitor_moves_along_one_key(airflow, telomere, scenario):
+    dag_id, execution, lifecycle, task_lifecycle = SCHEDULED_SCENARIOS[scenario]
+    key = "schedule"
     before = telomere.get_by_key(lifecycle, key)
-    airflow.wait_for_dag("e2e_scheduled")
-    airflow.unpause("e2e_scheduled")
+    airflow.wait_for_dag(dag_id)
+    airflow.unpause(dag_id)
     try:
         first = telomere.wait_for_key(lifecycle, key, not_id=before and before["id"], timeout=240)
         assert _run_state(first) == "running"
@@ -261,12 +296,32 @@ def test_schedule_monitor_moves_along_one_key(airflow, telomere):
         assert _run_state(second) == "running"
         assert second["tags"]["type"] == "schedule"
         assert _run_state(telomere.get_run(first["id"])) == "completed"
+
+        # The DAG run the first monitor run follows completed on its own
+        # execution lifecycle, keyed by the Airflow run id.
+        first_run_id = first["name"].removeprefix("after ")
+        assert airflow.wait_for_dagrun(dag_id, first_run_id) == "success"
+        execution_run = telomere.wait_for_key(execution, first_run_id)
+        assert execution_run["tags"]["dag_id"] == dag_id
+        assert telomere.wait_for_run_state(execution_run["id"], COMPLETED_STATES, timeout=60)
+
+        if task_lifecycle is not None:
+            # Unkeyed task runs: find this DAG run's by its original tags.
+            task_runs = [
+                run
+                for run in telomere.runs_on_lifecycle(task_lifecycle)
+                if run.get("tags", {}).get("dag_id") == dag_id
+                and run["tags"].get("run_id") == first_run_id
+                and run["tags"].get("task_id") == "work"
+            ]
+            assert len(task_runs) == 1
+            assert telomere.wait_for_run_state(task_runs[0]["id"], COMPLETED_STATES, timeout=60)
     finally:
         # Stop the schedule and close its slot, so the teardown raises no
         # timeout alert. Wait out a dag run already queued, or its start
         # would reopen the slot after the end.
-        airflow.set_paused("e2e_scheduled", True)
+        airflow.set_paused(dag_id, True)
         try:
-            airflow.wait_for_no_active_dagruns("e2e_scheduled")
+            airflow.wait_for_no_active_dagruns(dag_id)
         finally:
             telomere.end_by_key(lifecycle, key, "e2e teardown")

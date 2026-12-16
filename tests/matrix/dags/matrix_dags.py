@@ -15,6 +15,7 @@ from airflow.providers.standard.operators.python import (
 )
 from airflow.sdk import DAG
 
+from telomere_provider.operators.telomere import TelomereLifecycleOperator
 from telomere_provider.utils import enable_telomere_tracking
 
 
@@ -143,3 +144,32 @@ with DAG(
 ) as dag_scheduled:
     PythonOperator(task_id="a", python_callable=ok)
 track(dag_scheduled)
+
+
+# Row 15: a schedulable DAG whose ID has 92 letters. "<dag_id>.dag" (96
+# characters) is a valid Telomere name; "<dag_id>.schedule" (101) is not, so
+# only the schedule monitor moves to a fallback lifecycle.
+LONG_SCHEDULED_DAG_ID = "matrixlong" + "x" * 82
+with DAG(
+    LONG_SCHEDULED_DAG_ID,
+    schedule=timedelta(hours=1),
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+) as dag_long_scheduled:
+    PythonOperator(task_id="a", python_callable=ok)
+track(dag_long_scheduled)
+
+
+# Row 16: task-level tracking on a 99-letter DAG ID without the listener tag.
+# The default name "<dag_id>.t" is 101 characters and a rendered custom name
+# carries a space; both go to task fallbacks. fail_on_telomere_error=True, so
+# a refused start would fail the task before its callable ran.
+LONG_TASK_DAG_ID = "matrixtask" + "x" * 89
+with DAG(LONG_TASK_DAG_ID, schedule=None, params={"region": "US"}) as dag_long_task:
+    TelomereLifecycleOperator(task_id="t", python_callable=ok, fail_on_telomere_error=True)
+    TelomereLifecycleOperator(
+        task_id="report",
+        lifecycle_name="{{ params.region }} report",
+        python_callable=boom,
+        fail_on_telomere_error=True,
+    )

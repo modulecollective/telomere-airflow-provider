@@ -12,6 +12,7 @@ from time import sleep
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.sdk import DAG
 
+from telomere_provider.operators.telomere import TelomereLifecycleOperator
 from telomere_provider.utils import enable_telomere_tracking
 
 
@@ -78,3 +79,18 @@ with DAG(
 ) as dag_scheduled:
     PythonOperator(task_id="a", python_callable=ok)
 enable_telomere_tracking(dag_scheduled)
+
+
+# Scenario: the same schedule monitor on a 97-character DAG ID. Neither
+# "<dag_id>.dag" nor "<dag_id>.schedule" is a valid Telomere lifecycle name,
+# so the listener uses the dag- and schedule- fallbacks, and the task
+# operator's default "<dag_id>.work" goes to its task- fallback.
+E2E_LONG_DAG_ID = "e2e_" + "x" * 93
+with DAG(
+    E2E_LONG_DAG_ID,
+    schedule=timedelta(minutes=1),
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+) as dag_long_scheduled:
+    TelomereLifecycleOperator(task_id="work", python_callable=ok, fail_on_telomere_error=True)
+enable_telomere_tracking(dag_long_scheduled)

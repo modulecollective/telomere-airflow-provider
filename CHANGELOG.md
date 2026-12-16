@@ -5,6 +5,32 @@ All notable changes to telomere-airflow-provider will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A lifecycle name that Telomere refuses no longer turns tracking off
+  silently. Telomere names allow 1–100 ASCII letters, digits, `.`, `_` and
+  `-`, starting with a letter or digit; Airflow IDs allow 250 characters,
+  Unicode and leading punctuation. 3.0.0 sent `<dag_id>.dag`,
+  `<dag_id>.schedule` and `<dag_id>.<task_id>` regardless, so a DAG ID of 92
+  letters lost its schedule monitor, one of 97 its execution tracking, and a
+  long or punctuated task name its task run (or, with
+  `fail_on_telomere_error=True`, failed the task). Each complete name is now
+  checked on its own; a valid name is unchanged, any other becomes
+  `<kind>-<readable part>-<digest>` (kind `dag`, `schedule` or `task`; digest
+  the first 32 hex digits of SHA-256 over the original name). For DAG
+  `_daily` the execution lifecycle is
+  `dag-daily-9bfc96791cd47c34de4714e6816968f4`. A DAG ID of 92–96 characters
+  keeps its literal execution lifecycle and only its schedule monitor moves.
+  The task operator adds the `<dag_id>.` prefix before the check, so a
+  relative custom name and its prefixed spelling share one lifecycle. Runs
+  keep the original `dag_id`, `run_id` and `task_id` tags, which is how to
+  find the Airflow objects behind a fallback name.
+  Existing valid names need no migration. Upgrade the scheduler and API
+  server together (an older API server cannot address a fallback execution
+  lifecycle); workers need the upgrade for task-level tracking.
+
 ## [3.0.0] - 2026-12-15
 
 Telomere replaced its by-id end and fail routes and its respawn and unspawn

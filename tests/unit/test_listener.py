@@ -1,5 +1,11 @@
 """Tier 1: listener event handling without an Airflow scheduler."""
 
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import textwrap
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import entry_points
@@ -252,3 +258,139 @@ def test_telomere_tag_survives_dag_serialization():
     serializer = getattr(serialized_objects, "DagSerialization", serialized_objects.SerializedDAG)
 
     assert "telomere" in serializer.serialize_dag(dag)["tags"]
+
+
+def _fallback(kind, hint, candidate):
+    return f"{kind}-{hint}-{hashlib.sha256(candidate.encode()).hexdigest()[:32]}"
+
+
+# (dag_id, execution lifecycle, schedule lifecycle), derived by hand.
+LONG_DAG_ID = "d" * 92
+NAMED_DAGS = [
+    (
+        "_daily",
+        "dag-daily-9bfc96791cd47c34de4714e6816968f4",
+        "schedule-daily-362b32faccbc725709f9774a54821924",
+    ),
+    (
+        LONG_DAG_ID,
+        f"{LONG_DAG_ID}.dag",
+        _fallback("schedule", "d" * 58, f"{LONG_DAG_ID}.schedule"),
+    ),
+    (
+        "d" * 97,
+        _fallback("dag", "d" * 58, f"{'d' * 97}.dag"),
+        _fallback("schedule", "d" * 58, f"{'d' * 97}.schedule"),
+    ),
+]
+
+
+@pytest.mark.parametrize(("dag_id", "execution", "monitor"), NAMED_DAGS)
+@pytest.mark.parametrize(
+    ("event", "action", "verdict"),
+    [("on_dag_run_success", "end_run", "succeeded"), ("on_dag_run_failed", "fail_run", "failed")],
+)
+@pytest.mark.parametrize("run_id", ["scheduled__2026-12-15T00:00:00+00:00", "_custom run"])
+def test_start_and_detached_terminal_event_share_one_address(
+    hook, monkeypatch, dag_id, execution, monitor, event, action, verdict, run_id
+):
+    url = listener.build_airflow_url
+    monkeypatch.setattr(listener, "_dag_model_metadata", Mock(return_value=({"telomere"}, None)))
+    attached = make_dag_run(make_dag(scheduled=True), dag_id=dag_id, run_id=run_id)
+
+    listener.on_dag_run_running(attached, "started")
+
+    start, schedule = (c.kwargs for c in hook.start_run.call_args_list)
+    assert start["lifecycle_name"] == execution
+    assert start["key"] == run_key(run_id)
+    assert schedule["lifecycle_name"] == monitor
+    assert schedule["lifecycle_name"] != start["lifecycle_name"]
+    assert schedule["key"] == "schedule"
+    for sent in (start, schedule):
+        # Tags and the Airflow link keep the original IDs.
+        assert sent["tags"]["dag_id"] == dag_id
+        assert sent["tags"]["run_id"] == run_id
+        assert sent["url"] == "http://airflow/run"
+    url.assert_called_with(dag_id, run_id)
+
+    # A fresh event with no DAG attached, as the API server fires it after a
+    # manual mark: tracking comes from the model tags, the address from the
+    # DAG ID alone.
+    detached = make_dag_run(dag_id=dag_id, run_id=run_id)
+    getattr(listener, event)(detached, "reason")
+
+    getattr(hook, action).assert_called_once_with(
+        execution, run_key(run_id), message=f"Airflow DAG run {verdict}: reason"
+    )
+
+
+@pytest.mark.parametrize("dag_id", ["_daily", "d" * 97])
+def test_unscheduled_dag_with_fallback_name_starts_no_monitor(hook, dag_id):
+    listener.on_dag_run_running(make_dag_run(make_dag(), dag_id=dag_id), "started")
+
+    (start,) = (c.kwargs for c in hook.start_run.call_args_list)
+    assert start["lifecycle_name"] == dict((d, e) for d, e, _ in NAMED_DAGS)[dag_id]
+
+
+_EVENT_SCRIPT = textwrap.dedent(
+    """
+    import json, sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from airflow.exceptions import AirflowException
+    from telomere_provider.plugins import listener
+
+    phase, dag_id, run_id = sys.argv[1:]
+    hook = Mock()
+    hook.start_run.return_value = {"id": "r", "key": "k"}
+    listener.TelomereHook = Mock(return_value=hook)
+    listener.build_airflow_url = Mock(return_value="http://airflow/run")
+    listener._dag_model_metadata = Mock(return_value=({"telomere"}, None))
+    dag = SimpleNamespace(
+        tags=["telomere"], dagrun_timeout=None,
+        timetable=SimpleNamespace(can_be_scheduled=True),
+    )
+    dag_run = SimpleNamespace(
+        dag_id=dag_id, run_id=run_id, run_type="scheduled", logical_date=None,
+        data_interval_start=None, data_interval_end=None,
+        dag=dag if phase == "start" else None,
+        get_dag=Mock(side_effect=AirflowException),
+    )
+    if phase == "start":
+        dag_run.get_dag = Mock(return_value=dag)
+        listener.on_dag_run_running(dag_run, "started")
+        sent = [[c.kwargs["lifecycle_name"], c.kwargs["key"]] for c in hook.start_run.call_args_list]
+    else:
+        listener.on_dag_run_success(dag_run, "done")
+        sent = [list(c.args) for c in hook.end_run.call_args_list]
+    print(json.dumps(sent))
+    """
+)
+
+
+def _event_in_new_interpreter(phase, dag_id, run_id, hash_seed):
+    env = {**os.environ, "PYTHONHASHSEED": hash_seed}
+    out = subprocess.run(
+        [sys.executable, "-c", _EVENT_SCRIPT, phase, dag_id, run_id],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def test_start_and_terminal_in_separate_interpreters_agree_on_the_address():
+    # The scheduler starts the run; the API server may end it. Each computes
+    # the address on its own, with its own hash seed.
+    run_id = "_custom run"
+    started = _event_in_new_interpreter("start", "_daily", run_id, "1")
+    ended = _event_in_new_interpreter("end", "_daily", run_id, "2")
+
+    key = run_key(run_id)
+    assert started == [
+        ["dag-daily-9bfc96791cd47c34de4714e6816968f4", key],
+        ["schedule-daily-362b32faccbc725709f9774a54821924", "schedule"],
+    ]
+    assert ended == [["dag-daily-9bfc96791cd47c34de4714e6816968f4", key]]
