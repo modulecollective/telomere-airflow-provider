@@ -59,22 +59,32 @@ changes:
   gets a fallback name (see [Lifecycle names](#lifecycle-names)).
 - `on_dag_run_success` resolves that run as completed.
 - `on_dag_run_failed` resolves it as failed, including scheduler timeouts and
-  all-tasks-deadlocked outcomes.
+  all-tasks-deadlocked outcomes. If Telomere has no run for this attempt
+  because its start was lost, the listener starts one and fails it at once
+  (see [the gap](#tracking-guarantee)).
 
 Every event addresses the Telomere run by a key computed from the Airflow
-`run_id`, so nothing is looked up and nothing is remembered between events.
-Tracking stays correct when the terminal event fires in another process
-(after a scheduler restart, or when a run is marked through the API server),
-when several runs of one DAG are in flight, and when a finished DAG run is
-cleared and runs again: the re-run starts a new Telomere run on the same key
-(see [cleared runs](#tracking-guarantee) below for the earlier one).
+`run_id` and the attempt's `start_date`, so nothing is looked up and nothing
+is remembered between events. Tracking stays correct when the terminal event
+fires in another process (after a scheduler restart, or when a run is marked
+through the API server), when several runs of one DAG are in flight, and
+when a finished DAG run is cleared and runs again: Airflow keeps the `run_id`
+but gives the re-run a new start date, so the re-run has its own key and
+never touches the earlier attempt's record (see
+[cleared runs](#tracking-guarantee)).
 
-The key is the `run_id` itself when it satisfies Telomere's key rule, which
-every id Airflow generates (`scheduled__…`, `manual__…`) does. Any other id is
-keyed as `sha256-` plus its hex digest. The run is named after the `run_id`,
-so alerts read `my_dag.dag / scheduled__2026-12-15T00:00:00+00:00`, and it
-carries `dag_id`, `run_id`, `run_type`, and (when present) `logical_date`
-tags, plus a link to the Airflow run.
+The key is `<run_id>@<start>`, with the start date in UTC, six fractional
+digits and `+00:00`:
+`scheduled__2026-12-15T00:00:00+00:00@2026-12-15T00:00:03.120456+00:00`. Every
+id Airflow generates (`scheduled__…`, `manual__…`) gives a key Telomere
+accepts. For any other id (one starting with `_`, or a key over 200
+characters) the whole string is sent as `sha256-` plus its hex digest. A DAG
+run event without a timezone-aware start date (for example a run marked
+failed before it ever ran) cannot be tied to an attempt, so it is logged as a
+warning and not sent. The run is named after the `run_id`, so alerts read
+`my_dag.dag / scheduled__2026-12-15T00:00:00+00:00`, and it carries `dag_id`,
+`run_id`, `run_type`, and (when present) `logical_date` tags, plus a link to
+the Airflow run.
 
 The listener reads Airflow's metadata database only through the DAG run's
 own session and never commits it: the scheduler calls listeners inside its
@@ -119,30 +129,55 @@ passes without renewal. This is the deadman switch for a scheduler or DAG
 that stops creating runs entirely.
 
 **The gap: a start Telomere never recorded.** If the start never reaches
-Telomere, there is no new run and no per-run timer to time out. The terminal
-report then finds no run on the key, gets a 404, and the listener logs a
-warning (`No running Telomere run found for <dag_id>/<run_id>`). The provider
-does not retry writes (see [Connection options](#connection-options)). A lost
-reply alone does not prove the start was lost: the server may have recorded
-it, and then the run is tracked and timed as usual. Either way, when the DAG
-start call raises, the listener skips the schedule update, and any pending
-monitor keeps its previous deadline. Two examples:
+Telomere, there is no run and no per-run timer while the DAG run is in
+flight. The provider does not retry writes (see
+[Connection options](#connection-options)). A lost reply alone does not prove
+the start was lost: the server may have recorded it, and then the run is
+tracked and timed as usual. Either way, when the DAG start call raises, the
+listener skips the schedule update, and any pending monitor keeps its
+previous deadline. What happens next depends on how the DAG run ends:
+
+- **It fails.** The `fail` finds no run on the attempt's key and gets a 404.
+  The listener logs a warning
+  (`No Telomere run found for failed DAG run <dag_id>/<run_id>; starting one
+  to record the failure`), starts the attempt's run with its usual name,
+  tags, link and timeout, and fails it with Airflow's message. The failure
+  is recorded and alerts as usual, but the run begins when the failure is
+  reported, so its duration in Telomere says nothing about how long the DAG
+  run took. This is one attempt with no retry. If Telomere is still
+  unreachable at that moment, nothing is recorded; if the late start lands
+  but the `fail` does not, that run times out and alerts.
+- **It succeeds.** The `end` gets a 404 and the listener logs a warning
+  (`No running Telomere run found for <dag_id>/<run_id>`). Nothing is
+  recorded, which is not a false report.
+- **It never ends, or Airflow never reports the end** (for example, the
+  scheduler is lost). Nothing alerts for that attempt, except a schedule
+  monitor whose deadline expires before the next start renews it.
+
+Two examples:
 
 - A manual run of an unscheduled DAG (`schedule=None`) whose start is lost
-  goes unrecorded and raises no alert.
-- Even on a daily DAG, a manual run during a brief outage can fail unnoticed.
-  The monitor keeps the deadline the previous run set. If the next scheduled
-  start renews the monitor before that deadline, the old monitor completes
-  without alerting, and the manual run remains unrecorded.
+  and that then succeeds goes unrecorded. If it fails, the failure is
+  recorded when Airflow reports it, provided Telomere is reachable then.
+- On a daily DAG, a manual run during a brief outage keeps the monitor on the
+  deadline the previous run set. If the outage is over when that manual run
+  fails, the failure is recorded late. If the outage still lasts, the run can
+  fail unnoticed. The next scheduled start renews the monitor before the old
+  deadline, so the old monitor completes without alerting.
 
-**Cleared runs.** A cleared DAG run's re-run starts on the same key. When
-that start is recorded and the earlier attempt's run is still open because
-its verdict never reached Telomere, the earlier run is closed as timed out:
-the provider cannot know how it ended, and a lost report never turns into a
-success. If the re-run's start never lands, its terminal report targets the
-latest run on the key, which is the earlier attempt's: a success can then
-complete an earlier timed-out record, so a recovery notice can appear for a
-run that already alerted.
+Two concurrent failure reports for one attempt, or an original start still
+in flight when the failure is reported, can leave an extra Telomere run for
+that same attempt. Exactly-once recording would need coordination on the
+Telomere side.
+
+**Cleared runs.** Each execution attempt of a DAG run has its own key, so
+clearing a finished DAG run leaves the earlier attempt's record as it was.
+If that attempt's verdict never reached Telomere, its run times out at its
+own deadline and alerts; the re-run never closes it, and a lost report never
+turns into a success. A re-run whose start is lost is handled like any other
+lost start (above): its failure is recorded on its own key, and a success
+cannot complete an earlier, timed-out record. A start sent twice for the very
+same attempt replaces the first run as timed out.
 
 ### Lifecycle names
 
@@ -181,12 +216,29 @@ task, `task_id`) tags and a link to Airflow, which is where to find the
 Airflow objects behind a fallback lifecycle. Fallback names are stable across
 restarts and provider upgrades.
 
-Before this fix, such a DAG's schedule monitor, execution tracking or task
+Before 4.0.0, such a DAG's schedule monitor, execution tracking or task
 tracking silently failed to start, because Telomere refused to create the
 lifecycle. Existing valid names need no migration. Upgrade the scheduler and
 the API server together, since an older API server cannot address a fallback
 execution lifecycle when a run is marked there; workers need the upgrade for
 task-level tracking.
+
+### Upgrading to 4.0
+
+4.0 changes every DAG run's Telomere key from `<run_id>` to
+`<run_id>@<start>` (see [DAG-run tracking](#dag-run-tracking)), so that a
+cleared re-run has its own record.
+
+- Let tracked DAG runs finish first (or pause tracked DAGs until they have),
+  then upgrade the scheduler and the API server together. A run that 3.x
+  started cannot be resolved with a 4.0 key: it times out at its deadline,
+  even if 4.0 records the failure as a separate run. An older API server
+  would also address runs marked there with the old key.
+- `telomere_provider.utils.keys.run_key` takes `(run_id, start_date)`.
+- `TelomereHook` is unchanged.
+- The lifecycle-name fix (see [Lifecycle names](#lifecycle-names)) first
+  ships in 4.0.0, so workers need the upgrade for task-level tracking of
+  names Telomere refuses.
 
 ### Upgrading to 3.0
 

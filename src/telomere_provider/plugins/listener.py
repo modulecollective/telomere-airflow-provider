@@ -252,5 +252,5 @@ def on_dag_run_success(dag_run: Any, msg: str) -> None:
 
 @hookimpl
 def on_dag_run_failed(dag_run: Any, msg: str) -> None:
-    """Resolve the DAG run's Telomere run as failed."""
+    """Resolve the attempt's Telomere run as failed, recording it late if its start was lost."""
     _resolve_terminal_run(dag_run, msg, succeeded=False)

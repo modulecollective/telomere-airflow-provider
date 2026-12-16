@@ -5,10 +5,52 @@ All notable changes to telomere-airflow-provider will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [4.0.0] - 2026-12-16
+
+Airflow keeps a DAG run's `run_id` when the run is cleared, so 3.0 sent every
+attempt of a cleared run to one Telomere key. When a re-run's start was lost
+and the re-run then failed, its `fail` reached the earlier attempt's
+completed record, Telomere refused it with 409, and the failure was recorded
+nowhere: no failed run, no timeout, only an INFO log line. 4.0 gives each
+execution attempt its own key and records such a failure late.
+
+### Changed
+
+- **Breaking: one Telomere key per execution attempt.** The listener keys a
+  DAG run's Telomere run as `<run_id>@<start>`, where `<start>` is the
+  attempt's Airflow `start_date` in UTC with six fractional digits and
+  `+00:00`, for example
+  `scheduled__2026-12-15T00:00:00+00:00@2026-12-15T00:00:03.120456+00:00`.
+  A key Telomere would refuse (a run id starting with `_`, or a key over 200
+  characters) is sent as `sha256-` plus the hex digest of that whole string.
+  The scheduler gives every attempt a new start date and keeps it until the
+  attempt ends, so the running and terminal events of one attempt agree in
+  any process, and a re-run never touches an earlier attempt's record.
+  `run_key(run_id, start_date)` in `telomere_provider.utils.keys` takes both
+  arguments.
+- A DAG-run event whose `start_date` is missing or has no timezone (for
+  example a run marked failed before it ever ran) is logged as a warning and
+  not sent to Telomere; nothing is guessed from the clock or the logical date.
+- Clearing a finished DAG run no longer replaces anything: the earlier
+  attempt's record stays as it was, and if its verdict never arrived it times
+  out at its own deadline. `onReplace: "timeout"` still applies to a repeated
+  start of the very same attempt.
 
 ### Fixed
 
+- A failed DAG run whose start never reached Telomere is now recorded. When
+  `fail` finds no run on the attempt's key (404), the listener logs a
+  warning, starts the attempt's run with the usual name, tags, link and
+  timeout, and fails it with Airflow's message. This happens once, with no
+  retry and without touching the schedule monitor. The late run begins at
+  reporting time, so its duration does not reflect the DAG run's. A
+  success whose start was lost is still only logged. If Telomere is still
+  unreachable when the failure is reported, or Airflow never reports it,
+  the attempt can still go unalerted.
+- A cleared re-run whose start was lost and that then succeeded could
+  complete the earlier attempt's timed-out record ("finished after all") for
+  an attempt that had failed. The re-run now has its own key and gets the
+  usual "No running Telomere run found" warning.
 - A lifecycle name that Telomere refuses no longer turns tracking off
   silently. Telomere names allow 1–100 ASCII letters, digits, `.`, `_` and
   `-`, starting with a letter or digit; Airflow IDs allow 250 characters,
@@ -30,6 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Existing valid names need no migration. Upgrade the scheduler and API
   server together (an older API server cannot address a fallback execution
   lifecycle); workers need the upgrade for task-level tracking.
+
+### Upgrade note
+
+Let tracked DAG runs finish (or pause tracked DAGs until they have), then
+upgrade the scheduler and the API server together. A run that 3.x started
+is keyed by its `run_id` alone, so 4.0 cannot resolve it: it times out at its
+deadline even if 4.0 records the failure as a separate run. An older API
+server marking a run would use the old key, too.
 
 ## [3.0.0] - 2026-12-15
 
