@@ -47,6 +47,15 @@ starts. Airflow isolates listener errors, so none of this shows in Airflow.
   CI legs Python 3.11 / Airflow 3.0.6 and Python 3.14 / Airflow 3.4,
   current majors of the GitHub Actions, and SPDX licence metadata.
 
+### Fixed
+
+- The scheduler no longer crashes on a tracked DAG that has a schedule. In 2.x
+  the listener's running event read the DAG's next run time through Airflow's
+  scoped session and committed it, inside the scheduler loop's commit guard.
+  The scheduler logged `UNEXPECTED COMMIT - THIS WILL BREAK HA LOCKS!`, died
+  with `DetachedInstanceError`, restarted, and fired the same event again.
+  The listener now reads through the DAG run's own session without committing.
+
 ### Removed
 
 - `TelomereHook.respawn`, `unspawn` and `ensure_lifecycle`. The routes behind

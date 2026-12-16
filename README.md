@@ -96,7 +96,10 @@ A DAG run that outlives its Telomere timeout and then succeeds is recorded as
 completed, and Telomere sends its "finished after all" notice. A failure
 after the timeout leaves the run timed out.
 
-Listener errors are isolated by Airflow and cannot change a DAG run's state.
+The listener reads Airflow's metadata database only through the DAG run's
+own session and never commits it: the scheduler calls listeners inside its
+own transaction. Listener errors are isolated by Airflow and cannot change a
+DAG run's state.
 A write outage can therefore leave a Telomere run open until its timeout, but
 it cannot fail the user's workflow.
 
