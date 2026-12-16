@@ -9,14 +9,16 @@ Airflow's own dag-run final state.
 
 The invariant every row protects: Telomere never reports "completed" for a
 dag run whose Airflow final state is failed. Anything that prevents explicit
-reporting must leave the run dangling (timeout alert), never resolve it
-wrongly.
+reporting after the start was recorded must leave the run dangling (timeout
+alert), never resolve it wrongly. A start that never reached Telomere leaves
+nothing to time out; rows 9 and 9b pin that gap (README.md#tracking-guarantee).
 """
 
 import importlib.util
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 
 from airflow import settings
 from airflow.models.dagrun import DagRun
@@ -51,6 +53,10 @@ def run_dag(dag, **test_kwargs):
 
     with patch.object(DagRun, "update_state", update_state):
         return dag.test(**test_kwargs)
+
+
+# Three distinct manual runs of the scheduled DAG for row 9b.
+GAP_DATES = [datetime(2026, 12, 14, hour, tzinfo=timezone.utc) for hour in (1, 2, 3)]
 
 
 class TestLayer1Explicit:
@@ -122,13 +128,59 @@ class TestLayer1Explicit:
     def test_row9_api_down_at_start(self, telomere):
         # No run was ever started, so there is nothing to resolve: the
         # terminal end finds no run on the key (404) and the listener no-ops
-        # rather than inventing a report. Scheduled DAGs stay covered by the
-        # .schedule deadline; the manual-run gap is documented.
+        # rather than inventing a report. This DAG has no schedule monitor, so
+        # nothing alerts: the known gap in README.md#tracking-guarantee.
         telomere.starts_down = True
         dr = run_dag(dags.dag_success)
         assert dr.state == DagRunState.SUCCESS  # tracking failure never fails the DAG
         assert telomere.attempted_resolutions() == [("end", run_key(dr.run_id))]
         assert telomere.resolutions() == []
+
+    def test_row9b_missed_start_on_a_scheduled_dag_goes_unrecorded(self, telomere):
+        # The gap is not limited to unscheduled DAGs. A manual run during a
+        # brief outage loses its start, and the listener then skips the
+        # schedule update, so the monitor keeps its earlier deadline. When the
+        # next run's start renews the monitor before that deadline, the old
+        # monitor completes without alerting and the missed run is never
+        # recorded. The fake models the renewal; it has no clock or alerts.
+        lifecycle = "matrix_scheduled.dag"
+        monitor = ("matrix_scheduled.schedule", "schedule")
+
+        first = run_dag(dags.dag_scheduled, logical_date=GAP_DATES[0], run_after=GAP_DATES[0])
+        (armed,) = telomere.runs_on(*monitor)
+        assert armed["status"] == "running"
+
+        telomere.starts_down = True
+        seen = len(telomere.m.request_history)
+        missed = run_dag(dags.dag_scheduled, logical_date=GAP_DATES[1], run_after=GAP_DATES[1])
+        during = telomere.m.request_history[seen:]
+        telomere.starts_down = False
+
+        missed_key = run_key(missed.run_id)
+        assert missed.state == DagRunState.SUCCESS  # tracking failure never fails the DAG
+        assert len({first.run_id, missed.run_id}) == 2
+        # Paths, not accepted writes: starts_down would also reject a schedule
+        # start, so only the attempted requests show it was skipped.
+        assert [(r.method, unquote(urlsplit(r.url).path)) for r in during] == [
+            ("POST", f"/api/lifecycles/{lifecycle}/runs"),
+            ("POST", f"/api/lifecycles/{lifecycle}/runs/{missed_key}/end"),
+        ]
+        assert telomere.runs_on(lifecycle, missed_key) == []
+        assert telomere.attempted_resolutions()[-1] == ("end", missed_key)
+        assert ("end", missed_key) not in telomere.resolutions()
+        assert telomere.runs_on(*monitor) == [armed]
+        assert armed["status"] == "running"  # same monitor, earlier deadline
+
+        recovered = run_dag(dags.dag_scheduled, logical_date=GAP_DATES[2], run_after=GAP_DATES[2])
+        assert recovered.state == DagRunState.SUCCESS
+        renewed = telomere.runs_on(*monitor)
+        assert [run["id"] for run in renewed][0] == armed["id"]
+        assert [run["status"] for run in renewed] == ["completed", "running"]
+        assert telomere.runs_on(lifecycle, missed_key) == []
+        assert telomere.resolutions() == [
+            ("end", run_key(first.run_id)),
+            ("end", run_key(recovered.run_id)),
+        ]
 
     def test_row10_api_down_at_terminal_event(self, telomere):
         # The report attempt errors; the run dangles server-side and the
